@@ -8,7 +8,7 @@ services:
       MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:?MSSQL_SA_PASSWORD is required}"
       MSSQL_PID: "Developer"
     ports:
-      - "${MSSQL_PORT:-14333}:1433"
+      - "127.0.0.1:${MSSQL_PORT:-14333}:1433"
     volumes:
       - sqlserver_data:/var/opt/mssql
     healthcheck:

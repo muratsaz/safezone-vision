@@ -215,38 +215,37 @@ public sealed class DatabaseSeeder
         DateTime utcNow,
         CancellationToken cancellationToken)
     {
-        User? user = await _dbContext.Users
-            .FirstOrDefaultAsync(u => u.Email == email, cancellationToken);
+        bool userExists = await _dbContext.Users
+            .AnyAsync(u => u.Email == email, cancellationToken);
 
-        if (user is null)
+        if (userExists)
         {
-            user = new User
-            {
-                Id = Guid.NewGuid(),
-                Email = email,
-                FullName = "System Administrator",
-                PasswordHash = _passwordHasher.HashPassword(password),
-                IsActive = true,
-                IsDeleted = false,
-                CreatedAtUtc = utcNow
-            };
-
-            _dbContext.Users.Add(user);
-            await _dbContext.SaveChangesAsync(cancellationToken);
+            _logger.LogInformation(
+                "Initial Admin user with email '{Email}' already exists; preserving existing password and roles.",
+                email);
+            return;
         }
 
-        bool hasAdminRole = await _dbContext.UserRoles
-            .AnyAsync(ur => ur.UserId == user.Id && ur.RoleId == adminRoleId, cancellationToken);
-
-        if (!hasAdminRole)
+        Guid userId = Guid.NewGuid();
+        var user = new User
         {
-            _dbContext.UserRoles.Add(new UserRole
-            {
-                UserId = user.Id,
-                RoleId = adminRoleId
-            });
+            Id = userId,
+            Email = email,
+            FullName = "System Administrator",
+            PasswordHash = _passwordHasher.HashPassword(password),
+            IsActive = true,
+            IsDeleted = false,
+            CreatedAtUtc = utcNow
+        };
 
-            await _dbContext.SaveChangesAsync(cancellationToken);
-        }
+        var userRole = new UserRole
+        {
+            UserId = userId,
+            RoleId = adminRoleId
+        };
+
+        _dbContext.Users.Add(user);
+        _dbContext.UserRoles.Add(userRole);
+        await _dbContext.SaveChangesAsync(cancellationToken);
     }
 }

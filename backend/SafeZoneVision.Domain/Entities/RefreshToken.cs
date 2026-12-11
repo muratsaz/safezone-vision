@@ -18,4 +18,6 @@ public class RefreshToken
     public DateTime CreatedAtUtc { get; set; }
 
     public DateTime? RevokedAtUtc { get; set; }
+
+    public string? ReplacedByTokenHash { get; set; }
 }

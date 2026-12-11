@@ -25,6 +25,8 @@ public class SafeZoneDbContext : DbContext, IApplicationDbContext
     public DbSet<User> Users => Set<User>();
     public DbSet<UserRole> UserRoles => Set<UserRole>();
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
+    public DbSet<ServiceApiKey> ServiceApiKeys => Set<ServiceApiKey>();
+    public DbSet<ServiceApiKeyCamera> ServiceApiKeyCameras => Set<ServiceApiKeyCamera>();
 
     IQueryable<Site> IApplicationDbContext.Sites => Sites;
     IQueryable<Camera> IApplicationDbContext.Cameras => Cameras;
@@ -34,6 +36,11 @@ public class SafeZoneDbContext : DbContext, IApplicationDbContext
     IQueryable<User> IApplicationDbContext.Users => Users;
     IQueryable<UserRole> IApplicationDbContext.UserRoles => UserRoles;
     IQueryable<RefreshToken> IApplicationDbContext.RefreshTokens => RefreshTokens;
+    IQueryable<ServiceApiKey> IApplicationDbContext.ServiceApiKeys => ServiceApiKeys;
+    IQueryable<ServiceApiKeyCamera> IApplicationDbContext.ServiceApiKeyCameras => ServiceApiKeyCameras;
+
+    void IApplicationDbContext.Add<TEntity>(TEntity entity) => base.Add(entity);
+    void IApplicationDbContext.Remove<TEntity>(TEntity entity) => base.Remove(entity);
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

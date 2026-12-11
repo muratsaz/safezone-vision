@@ -133,6 +133,10 @@ namespace SafeZoneVision.Infrastructure.Persistence.Migrations
                     b.Property<DateTime>("ExpiresAtUtc")
                         .HasColumnType("datetime2");
 
+                    b.Property<string>("ReplacedByTokenHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
                     b.Property<DateTime?>("RevokedAtUtc")
                         .HasColumnType("datetime2");
 
@@ -178,6 +182,77 @@ namespace SafeZoneVision.Infrastructure.Persistence.Migrations
                         .HasDatabaseName("UX_Roles_Name");
 
                     b.ToTable("Roles", (string)null);
+                });
+
+            modelBuilder.Entity("SafeZoneVision.Domain.Entities.ServiceApiKey", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("CreatedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("DeletedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime?>("ExpiresAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(true);
+
+                    b.Property<bool>("IsDeleted")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(false);
+
+                    b.Property<string>("KeyHash")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<string>("KeyPrefix")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("nvarchar(16)");
+
+                    b.Property<DateTime?>("LastUsedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("nvarchar(150)");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("KeyHash")
+                        .IsUnique()
+                        .HasDatabaseName("UX_ServiceApiKeys_KeyHash");
+
+                    b.ToTable("ServiceApiKeys", (string)null);
+                });
+
+            modelBuilder.Entity("SafeZoneVision.Domain.Entities.ServiceApiKeyCamera", b =>
+                {
+                    b.Property<Guid>("ServiceApiKeyId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("CameraId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("ServiceApiKeyId", "CameraId");
+
+                    b.HasIndex("CameraId")
+                        .HasDatabaseName("IX_ServiceApiKeyCameras_CameraId");
+
+                    b.ToTable("ServiceApiKeyCameras", (string)null);
                 });
 
             modelBuilder.Entity("SafeZoneVision.Domain.Entities.Site", b =>
@@ -300,9 +375,20 @@ namespace SafeZoneVision.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("EventId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("EvidenceContentType")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
                     b.Property<string>("EvidenceImagePath")
                         .HasMaxLength(500)
                         .HasColumnType("nvarchar(500)");
+
+                    b.Property<string>("EvidenceSha256")
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<long?>("EvidenceSizeBytes")
+                        .HasColumnType("bigint");
 
                     b.Property<double?>("ModelScore")
                         .HasColumnType("float");
@@ -365,6 +451,8 @@ namespace SafeZoneVision.Infrastructure.Persistence.Migrations
 
                             t.HasCheckConstraint("CK_ViolationEvents_DangerZoneEntry_RequiresZone", "([ViolationType] <> N'DangerZoneEntry' OR [DangerZoneId] IS NOT NULL)");
 
+                            t.HasCheckConstraint("CK_ViolationEvents_ModelScore_SubjectConsistency", "(([ModelScore] IS NULL AND [ModelScoreSubject] IS NULL) OR ([ModelScore] IS NOT NULL AND [ModelScoreSubject] IS NOT NULL AND LEN(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE([ModelScoreSubject], CHAR(9), N' '), CHAR(10), N' '), CHAR(13), N' ')))) > 0))");
+
                             t.HasCheckConstraint("CK_ViolationEvents_ModelScore_Validity", "([ModelScore] IS NULL OR ([ModelScore] >= 0.0 AND [ModelScore] <= 1.0))");
                         });
                 });
@@ -400,6 +488,25 @@ namespace SafeZoneVision.Infrastructure.Persistence.Migrations
                         .IsRequired();
 
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("SafeZoneVision.Domain.Entities.ServiceApiKeyCamera", b =>
+                {
+                    b.HasOne("SafeZoneVision.Domain.Entities.Camera", "Camera")
+                        .WithMany("ServiceApiKeyCameras")
+                        .HasForeignKey("CameraId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("SafeZoneVision.Domain.Entities.ServiceApiKey", "ServiceApiKey")
+                        .WithMany("CameraScopes")
+                        .HasForeignKey("ServiceApiKeyId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Camera");
+
+                    b.Navigation("ServiceApiKey");
                 });
 
             modelBuilder.Entity("SafeZoneVision.Domain.Entities.UserRole", b =>
@@ -451,6 +558,8 @@ namespace SafeZoneVision.Infrastructure.Persistence.Migrations
                 {
                     b.Navigation("DangerZones");
 
+                    b.Navigation("ServiceApiKeyCameras");
+
                     b.Navigation("ViolationEvents");
                 });
 
@@ -462,6 +571,11 @@ namespace SafeZoneVision.Infrastructure.Persistence.Migrations
             modelBuilder.Entity("SafeZoneVision.Domain.Entities.Role", b =>
                 {
                     b.Navigation("UserRoles");
+                });
+
+            modelBuilder.Entity("SafeZoneVision.Domain.Entities.ServiceApiKey", b =>
+                {
+                    b.Navigation("CameraScopes");
                 });
 
             modelBuilder.Entity("SafeZoneVision.Domain.Entities.Site", b =>

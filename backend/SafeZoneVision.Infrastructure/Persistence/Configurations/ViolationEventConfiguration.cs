@@ -22,6 +22,10 @@ public class ViolationEventConfiguration : IEntityTypeConfiguration<ViolationEve
             tableBuilder.HasCheckConstraint(
                 "CK_ViolationEvents_DangerZoneEntry_NoArtificialScore",
                 "([ViolationType] <> N'DangerZoneEntry' OR ([ModelScore] IS NULL AND [ModelScoreSubject] IS NULL))");
+
+            tableBuilder.HasCheckConstraint(
+                "CK_ViolationEvents_ModelScore_SubjectConsistency",
+                "(([ModelScore] IS NULL AND [ModelScoreSubject] IS NULL) OR ([ModelScore] IS NOT NULL AND [ModelScoreSubject] IS NOT NULL AND LEN(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE([ModelScoreSubject], CHAR(9), N' '), CHAR(10), N' '), CHAR(13), N' ')))) > 0))");
         });
 
         builder.HasKey(ve => ve.Id);
@@ -60,6 +64,14 @@ public class ViolationEventConfiguration : IEntityTypeConfiguration<ViolationEve
 
         builder.Property(ve => ve.EvidenceImagePath)
             .HasMaxLength(500);
+
+        builder.Property(ve => ve.EvidenceContentType)
+            .HasMaxLength(100);
+
+        builder.Property(ve => ve.EvidenceSizeBytes);
+
+        builder.Property(ve => ve.EvidenceSha256)
+            .HasMaxLength(64);
 
         builder.Property(ve => ve.Status)
             .HasConversion<string>()

@@ -26,6 +26,9 @@ public class RefreshTokenConfiguration : IEntityTypeConfiguration<RefreshToken>
         builder.Property(rt => rt.CreatedAtUtc)
             .IsRequired();
 
+        builder.Property(rt => rt.ReplacedByTokenHash)
+            .HasMaxLength(128);
+
         builder.HasOne(rt => rt.User)
             .WithMany(u => u.RefreshTokens)
             .HasForeignKey(rt => rt.UserId)

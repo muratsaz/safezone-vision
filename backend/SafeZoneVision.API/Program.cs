@@ -1,19 +1,194 @@
+using System.Text;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi.Models;
+using SafeZoneVision.API.Hubs;
+using SafeZoneVision.API.Middleware;
+using SafeZoneVision.API.Security;
+using SafeZoneVision.API.Services;
 using SafeZoneVision.Application;
+using SafeZoneVision.Application.Common.Interfaces;
 using SafeZoneVision.Infrastructure;
+using SafeZoneVision.Infrastructure.Options;
 using SafeZoneVision.Infrastructure.Persistence;
+using Serilog;
+
+bool seedOnly = args.Any(a => string.Equals(a, "--seed-only", StringComparison.OrdinalIgnoreCase));
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Host.UseSerilog((context, services, loggerConfiguration) =>
+{
+    loggerConfiguration
+        .ReadFrom.Configuration(context.Configuration)
+        .ReadFrom.Services(services)
+        .Enrich.FromLogContext()
+        .WriteTo.Console(
+            outputTemplate: "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} {Level:u3}] {SourceContext} {Message:lj}{NewLine}{Exception}");
+});
 
 builder.Services.AddApplication();
 builder.Services.AddInfrastructure(builder.Configuration);
 
+builder.Services.AddProblemDetails(options =>
+{
+    options.CustomizeProblemDetails = context =>
+    {
+        context.ProblemDetails.Instance = context.HttpContext.Request.Path;
+        context.ProblemDetails.Extensions["traceId"] = context.HttpContext.TraceIdentifier;
+    };
+});
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
+
+builder.Services.AddControllers()
+    .AddJsonOptions(options =>
+    {
+        options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+    });
+
+builder.Services.AddSignalR()
+    .AddJsonProtocol(options =>
+    {
+        options.PayloadSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+    });
+
+builder.Services.AddSingleton<IViolationNotifier, SignalRViolationNotifier>();
+
+JwtOptions jwtOptions = builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>() ?? new JwtOptions();
+
+if (!seedOnly)
+{
+    if (string.IsNullOrWhiteSpace(jwtOptions.SigningKey)
+        || jwtOptions.SigningKey.Length < 32
+        || Encoding.UTF8.GetByteCount(jwtOptions.SigningKey) < 32)
+    {
+        throw new InvalidOperationException(
+            "JWT signing key 'Jwt:SigningKey' is missing or too short (minimum 32 characters/bytes required for HS256). " +
+            "Configure environment variable 'Jwt__SigningKey' before starting the API.");
+    }
+}
+
+byte[] signingKeyBytes = string.IsNullOrWhiteSpace(jwtOptions.SigningKey)
+    ? new byte[32]
+    : Encoding.UTF8.GetBytes(jwtOptions.SigningKey);
+
+builder.Services
+    .AddAuthentication(options =>
+    {
+        options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+        options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
+    })
+    .AddJwtBearer(options =>
+    {
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = jwtOptions.Issuer,
+            ValidateAudience = true,
+            ValidAudience = jwtOptions.Audience,
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(signingKeyBytes),
+            ValidateLifetime = true,
+            ClockSkew = TimeSpan.Zero
+        };
+
+        options.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =>
+            {
+                if (string.IsNullOrEmpty(context.Token)
+                    && context.HttpContext.Request.Path.StartsWithSegments("/hubs")
+                    && context.Request.Query.TryGetValue("access_token", out var accessToken))
+                {
+                    context.Token = accessToken;
+                }
+
+                return Task.CompletedTask;
+            }
+        };
+    })
+    .AddScheme<AuthenticationSchemeOptions, ServiceApiKeyAuthenticationHandler>(
+        ServiceApiKeyDefaults.AuthenticationScheme,
+        _ => { });
+
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy(PolicyNames.AdminOnly, policy =>
+    {
+        policy.AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme);
+        policy.RequireAuthenticatedUser();
+        policy.RequireRole("Admin");
+    })
+    .AddPolicy(PolicyNames.SafetyOfficerOrAdmin, policy =>
+    {
+        policy.AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme);
+        policy.RequireAuthenticatedUser();
+        policy.RequireRole("Admin", "SafetyOfficer");
+    })
+    .AddPolicy(PolicyNames.AllAuthenticatedRoles, policy =>
+    {
+        policy.AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme);
+        policy.RequireAuthenticatedUser();
+        policy.RequireRole("Admin", "SafetyOfficer", "Viewer");
+    })
+    .AddPolicy(PolicyNames.AiServiceIngest, policy =>
+    {
+        policy.AddAuthenticationSchemes(ServiceApiKeyDefaults.AuthenticationScheme);
+        policy.RequireAuthenticatedUser();
+        policy.RequireClaim(ServiceApiKeyDefaults.ServiceKeyIdClaimType);
+    });
+
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "SafeZone Vision API",
+        Version = "v1"
+    });
+
+    var jwtScheme = new OpenApiSecurityScheme
+    {
+        Name = "Authorization",
+        Description = "Enter JWT Bearer token: Bearer {token}",
+        In = ParameterLocation.Header,
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "JWT",
+        Reference = new OpenApiReference
+        {
+            Type = ReferenceType.SecurityScheme,
+            Id = JwtBearerDefaults.AuthenticationScheme
+        }
+    };
+
+    var apiKeyScheme = new OpenApiSecurityScheme
+    {
+        Name = ServiceApiKeyDefaults.HeaderName,
+        Description = "AI Service API Key passed via X-API-Key header",
+        In = ParameterLocation.Header,
+        Type = SecuritySchemeType.ApiKey,
+        Reference = new OpenApiReference
+        {
+            Type = ReferenceType.SecurityScheme,
+            Id = ServiceApiKeyDefaults.AuthenticationScheme
+        }
+    };
+
+    options.AddSecurityDefinition(JwtBearerDefaults.AuthenticationScheme, jwtScheme);
+    options.AddSecurityDefinition(ServiceApiKeyDefaults.AuthenticationScheme, apiKeyScheme);
+
+    options.AddSecurityRequirement(new OpenApiSecurityRequirement
+    {
+        [jwtScheme] = Array.Empty<string>(),
+        [apiKeyScheme] = Array.Empty<string>()
+    });
+});
 
 var app = builder.Build();
 
-bool seedOnly = args.Any(a => string.Equals(a, "--seed-only", StringComparison.OrdinalIgnoreCase));
 if (seedOnly)
 {
     using IServiceScope scope = app.Services.CreateScope();
@@ -41,11 +216,20 @@ if (app.Configuration.GetValue<bool>("Database:AutoSeed"))
     }
 }
 
+app.UseExceptionHandler();
+app.UseStatusCodePages();
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI();
 }
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapControllers();
+app.MapHub<ViolationsHub>("/hubs/violations");
 
 app.MapGet("/health", async (SafeZoneDbContext dbContext, CancellationToken requestAborted) =>
 {
@@ -80,3 +264,5 @@ app.MapGet("/health", async (SafeZoneDbContext dbContext, CancellationToken requ
 .WithOpenApi();
 
 app.Run();
+
+public partial class Program { }

@@ -52,6 +52,12 @@ public class ViolationEvent
 
     public string? EvidenceImagePath { get; set; }
 
+    public string? EvidenceContentType { get; set; }
+
+    public long? EvidenceSizeBytes { get; set; }
+
+    public string? EvidenceSha256 { get; set; }
+
     public ViolationStatus Status { get; set; } = ViolationStatus.New;
 
     public Guid? ReviewedByUserId { get; set; }

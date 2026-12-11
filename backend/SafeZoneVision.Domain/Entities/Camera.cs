@@ -44,4 +44,6 @@ public class Camera : IAuditableEntity, ISoftDeletable
     public ICollection<DangerZone> DangerZones { get; set; } = new List<DangerZone>();
 
     public ICollection<ViolationEvent> ViolationEvents { get; set; } = new List<ViolationEvent>();
+
+    public ICollection<ServiceApiKeyCamera> ServiceApiKeyCameras { get; set; } = new List<ServiceApiKeyCamera>();
 }

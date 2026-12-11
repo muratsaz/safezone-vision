@@ -15,6 +15,11 @@ public interface IApplicationDbContext
     IQueryable<User> Users { get; }
     IQueryable<UserRole> UserRoles { get; }
     IQueryable<RefreshToken> RefreshTokens { get; }
+    IQueryable<ServiceApiKey> ServiceApiKeys { get; }
+    IQueryable<ServiceApiKeyCamera> ServiceApiKeyCameras { get; }
+
+    void Add<TEntity>(TEntity entity) where TEntity : class;
+    void Remove<TEntity>(TEntity entity) where TEntity : class;
 
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
 }
