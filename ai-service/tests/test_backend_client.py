@@ -215,7 +215,8 @@ async def test_spool_and_replay_preserves_event_id(tmp_path):
         transport=httpx.ASGITransport(app=app),
     )
     replayed = await replay_client.replay_spooled({camera_id: "cam-key"})
-    assert replayed == 1
+    assert replayed.delivered_count == 1
+    assert replayed.remaining_pending_count == 0
     assert len(received) == 1
     assert received[0]["eventId"] == str(event.event_id)
     assert not (tmp_path / f"{event.event_id}.json").exists()

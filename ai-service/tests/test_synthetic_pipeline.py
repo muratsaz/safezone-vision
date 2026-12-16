@@ -200,12 +200,13 @@ async def test_end_to_end_synthetic_pipeline_and_mjpeg_stream():
 
     # Verify FastAPI endpoints: /health, /model/info, /cameras, and /streams/{camera_id}/mjpeg
     ai_app = create_app(
-        settings=Settings(),
+        settings=Settings(require_auth=True, stream_api_token="test-stream-token"),
         detector=detector,
         ingest_client=ingest_client,
         load_model_on_startup=False,
     )
     ai_app.state.service.workers[camera_id] = worker
+    auth_headers = {"X-Stream-Token": "test-stream-token"}
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=ai_app),
@@ -213,7 +214,12 @@ async def test_end_to_end_synthetic_pipeline_and_mjpeg_stream():
     ) as client:
         health_resp = await client.get("/health")
         assert health_resp.status_code == 200
-        assert health_resp.json()["status"] == "Healthy"
+        health_json = health_resp.json()
+        assert health_json["status"] == "Healthy"
+        assert health_json["events_generated"] == 3
+        assert health_json["events_delivered"] == 3
+        assert health_json["events_pending"] == 0
+        assert health_json["events_permanently_rejected"] == 0
 
         model_resp = await client.get("/model/info")
         assert model_resp.status_code == 200
@@ -224,13 +230,20 @@ async def test_end_to_end_synthetic_pipeline_and_mjpeg_stream():
         assert model_json["classNames"]["2"] == "NO-Hardhat"
         assert model_json["classNames"]["5"] == "Person"
 
-        cams_resp = await client.get("/cameras")
+        cams_resp = await client.get("/cameras", headers=auth_headers)
         assert cams_resp.status_code == 200
         cams = cams_resp.json()
         assert len(cams) == 1
         assert "supersecret" not in cams[0]["source_uri"]
+        assert cams[0]["events_generated"] == 3
+        assert cams[0]["events_delivered"] == 3
+        assert cams[0]["events_pending"] == 0
+        assert cams[0]["events_permanently_rejected"] == 0
 
-        mjpeg_resp = await client.get(f"/streams/{camera_id}/mjpeg?max_frames=1")
+        mjpeg_resp = await client.get(
+            f"/streams/{camera_id}/mjpeg?max_frames=1",
+            headers=auth_headers,
+        )
         assert mjpeg_resp.status_code == 200
         assert "multipart/x-mixed-replace; boundary=frame" in mjpeg_resp.headers["content-type"]
         body = mjpeg_resp.content

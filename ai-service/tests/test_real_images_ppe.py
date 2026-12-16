@@ -5,7 +5,8 @@ from pathlib import Path
 import cv2
 import pytest
 
-from app.models import PpeStatus
+from app.config import Settings
+from app.models import BoundingBox, Detection, PpeStatus
 from app.vision.detector import YoloPpeDetector
 from app.vision.ppe_evaluator import PersonPpeEvaluator
 from app.vision.tracker import PersonTracker
@@ -22,7 +23,12 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def real_detector() -> YoloPpeDetector:
-    detector = YoloPpeDetector(weights_path=WEIGHTS_PATH, confidence_threshold=0.25)
+    settings = Settings()
+    assert settings.confidence_threshold == pytest.approx(0.25)
+    detector = YoloPpeDetector(
+        weights_path=WEIGHTS_PATH,
+        confidence_threshold=settings.confidence_threshold,
+    )
     detector.load()
     return detector
 
@@ -118,3 +124,31 @@ def test_real_image_no_helmet_worker_triggers_explicit_violations(real_detector:
     assert worker.vest.reason == "explicit_no_vest_detected"
     assert worker.vest.model_score is not None and 0.0 < worker.vest.model_score <= 1.0
     assert worker.vest.model_score_subject == "person_torso_NO-Safety Vest"
+
+
+def test_real_image_missing_positive_helmet_without_explicit_no_helmet_never_violates(
+    real_detector: YoloPpeDetector,
+):
+    """
+    Person-centric safety rule check using real detections from `worker_no_helmet_site.jpg`:
+    If explicit `NO-Hardhat` is removed (leaving only `Person` with NO positive `Hardhat`),
+    the evaluator MUST return UNCERTAIN — missing positive helmet NEVER triggers a violation.
+    """
+    img_path = FIXTURES_DIR / "worker_no_helmet_site.jpg"
+    frame = cv2.imread(str(img_path))
+    assert frame is not None
+    frame_h, frame_w = frame.shape[:2]
+
+    detections = real_detector.detect(frame, frame_index=0)
+    person_only_detections: list[Detection] = [
+        d for d in detections if d.canonical_label == "person"
+    ]
+    assert len(person_only_detections) == 1
+
+    tracked = PersonTracker().update([d.bbox for d in person_only_detections])
+    assessments = PersonPpeEvaluator().evaluate(tracked, person_only_detections, frame_w, frame_h)
+    assert len(assessments) == 1
+    assert assessments[0].helmet.status == PpeStatus.UNCERTAIN
+    assert assessments[0].helmet.model_score is None
+    assert assessments[0].vest.status == PpeStatus.UNCERTAIN
+    assert assessments[0].vest.model_score is None
