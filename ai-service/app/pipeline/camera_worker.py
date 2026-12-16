@@ -7,7 +7,7 @@ from uuid import UUID
 
 import numpy as np
 
-from app.events.backend_client import BackendIngestClient, DeliveryResult
+from app.events.backend_client import BackendIngestClient
 from app.events.deduplicator import ViolationDeduplicator, ViolationObservation
 from app.geometry.danger_zone import evaluate_zones
 from app.models import (
@@ -41,9 +41,11 @@ class FrameDetector(Protocol):
 
 class CameraWorker:
     """
-    Manages the end-to-end analysis loop for a single camera:
-    VideoSource -> Detector -> Tracker -> PersonPpeEvaluator + DangerZone ->
-    Annotator -> Deduplicator -> BackendIngestClient + MJPEG frame buffer.
+    Manages the non-blocking end-to-end analysis loop for a single camera:
+    - Blocking frame reads (`source.next_frame`) and CPU/GPU vision work (detector, tracker,
+      PPE/zone evaluation, annotation, JPEG encoding) are offloaded via `asyncio.to_thread`.
+    - HTTP delivery is decoupled onto a dedicated per-worker `asyncio.Queue` + `_delivery_loop`
+      so slow backend retries/outages never stall MJPEG frame production or FastAPI endpoints.
     """
 
     def __init__(
@@ -80,10 +82,15 @@ class CameraWorker:
         self._deduplicator = ViolationDeduplicator(grace_period_seconds=grace_period_seconds)
 
         self._task: asyncio.Task[None] | None = None
+        self._delivery_task: asyncio.Task[None] | None = None
+        self._delivery_queue: asyncio.Queue[ViolationEventRecord | None] = asyncio.Queue()
+        self._in_flight_event: ViolationEventRecord | None = None
         self._stop_event = asyncio.Event()
         self._running = False
         self._frames_processed = 0
-        self._events_emitted = 0
+        self._events_generated = 0
+        self._events_delivered = 0
+        self._events_permanently_rejected = 0
         self._last_error: str | None = None
 
         self._latest_jpeg: bytes | None = None
@@ -102,17 +109,52 @@ class CameraWorker:
     def latest_jpeg(self) -> bytes | None:
         return self._latest_jpeg
 
+    @property
+    def frames_processed(self) -> int:
+        return self._frames_processed
+
+    @property
+    def events_generated(self) -> int:
+        return self._events_generated
+
+    @property
+    def events_delivered(self) -> int:
+        return self._events_delivered
+
+    @property
+    def events_permanently_rejected(self) -> int:
+        return self._events_permanently_rejected
+
+    @property
+    def queued_event_count(self) -> int:
+        # Exclude sentinel None if present by counting real queued events + in-flight event
+        in_flight = 1 if self._in_flight_event is not None else 0
+        queued = sum(1 for item in self._delivery_queue._queue if item is not None)
+        return queued + in_flight
+
     def update_zones(self, zones: list[DangerZoneConfig]) -> None:
         self._zones = list(zones)
 
-    def status(self) -> CameraStatusResponse:
+    def status(
+        self,
+        replayed_delivered: int = 0,
+        replayed_rejected: int = 0,
+    ) -> CameraStatusResponse:
+        pending_on_disk = self._ingest_client.pending_count(self.camera_id)
+        rejected_on_disk = len(self._ingest_client.permanent_rejections(self.camera_id))
         return CameraStatusResponse(
             camera_id=self.camera_id,
             source_type=self.source_type,
             source_uri=self.masked_source_uri,
             running=self._running,
             frames_processed=self._frames_processed,
-            events_emitted=self._events_emitted,
+            events_generated=self._events_generated,
+            events_delivered=self._events_delivered + replayed_delivered,
+            events_pending=self.queued_event_count + pending_on_disk,
+            events_permanently_rejected=max(
+                self._events_permanently_rejected + replayed_rejected,
+                rejected_on_disk,
+            ),
             active_zones=sum(1 for z in self._zones if z.is_active),
             last_error=self._last_error,
         )
@@ -135,7 +177,14 @@ class CameraWorker:
         self._stop_event.clear()
         self._last_error = None
         self._running = True
-        self._task = asyncio.create_task(self._run_loop(), name=f"camera-worker-{self.camera_id}")
+        self._delivery_task = asyncio.create_task(
+            self._delivery_loop(),
+            name=f"camera-delivery-{self.camera_id}",
+        )
+        self._task = asyncio.create_task(
+            self._run_loop(),
+            name=f"camera-worker-{self.camera_id}",
+        )
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -145,6 +194,19 @@ class CameraWorker:
             except asyncio.CancelledError:
                 pass
             self._task = None
+
+        # Promptly cancel delivery loop so slow HTTP retries never block shutdown,
+        # and spool any in-flight or queued events to disk so nothing is lost.
+        if self._delivery_task is not None:
+            if not self._delivery_task.done():
+                self._delivery_task.cancel()
+            try:
+                await self._delivery_task
+            except asyncio.CancelledError:
+                pass
+            self._delivery_task = None
+
+        self._spool_remaining_queue()
         self._running = False
         async with self._frame_condition:
             self._frame_condition.notify_all()
@@ -152,12 +214,26 @@ class CameraWorker:
     async def wait_until_done(self) -> None:
         if self._task is not None:
             await self._task
+        if self._delivery_task is not None:
+            await self._delivery_task
 
-    async def process_frame(
+    def _spool_remaining_queue(self) -> None:
+        while True:
+            try:
+                item = self._delivery_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            try:
+                if item is not None:
+                    self._ingest_client.spool_event(item)
+            finally:
+                self._delivery_queue.task_done()
+
+    def _process_frame_sync(
         self,
         video_frame: VideoFrame,
-    ) -> tuple[list[PersonAssessment], list[ViolationEventRecord], list[DeliveryResult]]:
-        """Process a single VideoFrame through detection, tracking, PPE/zone evaluation, annotation, and ingest."""
+        current_zones: list[DangerZoneConfig],
+    ) -> tuple[list[PersonAssessment], list[ViolationObservation], bytes]:
         frame_h, frame_w = video_frame.image.shape[:2]
         detections = self._detector.detect(video_frame.image, frame_index=video_frame.frame_index)
 
@@ -172,8 +248,6 @@ class CameraWorker:
         )
 
         observations: list[ViolationObservation] = []
-        current_zones = list(self._zones)
-
         for assessment in assessments:
             violated_zones = evaluate_zones(assessment.bbox, frame_w, frame_h, current_zones)
             assessment.violated_zone_ids = [z.id for z in violated_zones]
@@ -214,6 +288,22 @@ class CameraWorker:
 
         annotated = annotate_frame(video_frame.image, current_zones, assessments)
         jpeg_bytes = encode_jpeg(annotated, quality=self._jpeg_quality)
+        return assessments, observations, jpeg_bytes
+
+    async def process_frame(
+        self,
+        video_frame: VideoFrame,
+    ) -> tuple[list[PersonAssessment], list[ViolationEventRecord]]:
+        """
+        Process a single VideoFrame off the event loop, publish annotated JPEG to MJPEG buffer,
+        deduplicate violations, and enqueue new events for asynchronous delivery.
+        """
+        current_zones = list(self._zones)
+        assessments, observations, jpeg_bytes = await asyncio.to_thread(
+            self._process_frame_sync,
+            video_frame,
+            current_zones,
+        )
 
         async with self._frame_condition:
             self._latest_jpeg = jpeg_bytes
@@ -227,14 +317,38 @@ class CameraWorker:
             evidence_jpeg=jpeg_bytes,
         )
 
-        deliveries: list[DeliveryResult] = []
         for event in events:
-            result = await self._ingest_client.send_violation(event, self._camera_api_key)
-            deliveries.append(result)
-            self._events_emitted += 1
+            self._events_generated += 1
+            self._delivery_queue.put_nowait(event)
 
         self._frames_processed += 1
-        return assessments, events, deliveries
+        return assessments, events
+
+    async def _delivery_loop(self) -> None:
+        while True:
+            event = await self._delivery_queue.get()
+            if event is None:
+                self._delivery_queue.task_done()
+                break
+
+            self._in_flight_event = event
+            try:
+                result = await self._ingest_client.send_violation(event, self._camera_api_key)
+                if result.delivered:
+                    self._events_delivered += 1
+                elif result.permanently_rejected:
+                    self._events_permanently_rejected += 1
+            except asyncio.CancelledError:
+                if self._in_flight_event is not None:
+                    self._ingest_client.spool_event(self._in_flight_event)
+                    self._in_flight_event = None
+                raise
+            except Exception:
+                logger.exception("Unexpected error delivering event %s", event.event_id)
+                self._ingest_client.spool_event(event)
+            finally:
+                self._in_flight_event = None
+                self._delivery_queue.task_done()
 
     async def _run_loop(self) -> None:
         source = self._build_source()
@@ -245,12 +359,19 @@ class CameraWorker:
             self.masked_source_uri,
         )
         try:
-            for video_frame in source.frames():
-                if self._stop_event.is_set():
+            while not self._stop_event.is_set():
+                video_frame = await asyncio.to_thread(source.next_frame)
+                if video_frame is None or self._stop_event.is_set():
                     break
                 await self.process_frame(video_frame)
                 if self._frame_delay_seconds > 0:
-                    await asyncio.sleep(self._frame_delay_seconds)
+                    try:
+                        await asyncio.wait_for(
+                            self._stop_event.wait(),
+                            timeout=self._frame_delay_seconds,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
                 else:
                     await asyncio.sleep(0)
         except Exception as exc:
@@ -261,8 +382,10 @@ class CameraWorker:
                 self.masked_source_uri,
             )
         finally:
-            source.close()
+            await asyncio.to_thread(source.close)
             self._running = False
+            # Signal delivery loop to exit after draining already-queued items
+            self._delivery_queue.put_nowait(None)
             async with self._frame_condition:
                 self._frame_condition.notify_all()
 

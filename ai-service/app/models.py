@@ -131,7 +131,7 @@ class CameraStartRequest(BaseModel):
 
     source_type: Literal["video_file", "webcam", "rtsp", "synthetic"]
     source_uri: str = Field(..., min_length=1)
-    camera_api_key: str = Field(..., min_length=1)
+    camera_api_key: str | None = Field(default=None, min_length=1)
     zones: list[DangerZoneConfig] = Field(default_factory=list)
     fps_override: float | None = Field(default=None, gt=0.0)
     loop_video: bool = False
@@ -145,6 +145,9 @@ class CameraStatusResponse(BaseModel):
     source_uri: str
     running: bool
     frames_processed: int
-    events_emitted: int
+    events_generated: int
+    events_delivered: int
+    events_pending: int
+    events_permanently_rejected: int
     active_zones: int
     last_error: str | None = None

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hmac
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,7 +11,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 
 from app.config import Settings, get_settings
-from app.events.backend_client import BackendIngestClient
+from app.events.backend_client import BackendIngestClient, SpoolReplayResult
 from app.models import (
     CameraStartRequest,
     CameraStatusResponse,
@@ -23,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 
 class AiServiceState:
-    """In-memory service state managing the detector, ingest client, and active camera workers."""
+    """In-memory service state managing the detector, ingest client, camera keys, and active workers."""
 
     def __init__(
         self,
@@ -52,7 +54,12 @@ class AiServiceState:
             max_retry_attempts=settings.max_retry_attempts,
             spool_dir=settings.evidence_spool_dir,
         )
+        self.camera_api_keys: dict[UUID, str] = settings.parsed_camera_api_keys()
         self.workers: dict[UUID, CameraWorker] = {}
+        self.replayed_delivered_total: int = 0
+        self.replayed_delivered_by_camera: dict[UUID, int] = {}
+        self.replayed_rejected_total: int = 0
+        self.replayed_rejected_by_camera: dict[UUID, int] = {}
 
     @staticmethod
     def _resolve_weights_path(configured: Path) -> Path:
@@ -77,6 +84,63 @@ class AiServiceState:
             return self.yolo_detector.class_names
         return None
 
+    async def run_spool_replay(self) -> SpoolReplayResult:
+        """Replay spooled events using known server-side camera API keys and update counters."""
+        result = await self.ingest_client.replay_spooled(dict(self.camera_api_keys))
+        if result.delivered_count > 0:
+            self.replayed_delivered_total += result.delivered_count
+            for cam_id, count in result.delivered_by_camera.items():
+                self.replayed_delivered_by_camera[cam_id] = (
+                    self.replayed_delivered_by_camera.get(cam_id, 0) + count
+                )
+        if result.permanently_rejected_count > 0:
+            self.replayed_rejected_total += result.permanently_rejected_count
+            for cam_id, count in result.permanently_rejected_by_camera.items():
+                self.replayed_rejected_by_camera[cam_id] = (
+                    self.replayed_rejected_by_camera.get(cam_id, 0) + count
+                )
+        return result
+
+    def camera_status(self, worker: CameraWorker) -> CameraStatusResponse:
+        return worker.status(
+            replayed_delivered=self.replayed_delivered_by_camera.get(worker.camera_id, 0),
+            replayed_rejected=self.replayed_rejected_by_camera.get(worker.camera_id, 0),
+        )
+
+    def spool_status_payload(self) -> dict[str, object]:
+        rejections = self.ingest_client.permanent_rejections()
+        return {
+            "pendingCount": self.ingest_client.pending_count(),
+            "permanentRejectionCount": len(rejections),
+            "permanentRejections": [r.to_api_dict() for r in rejections],
+        }
+
+    def health_payload(self) -> dict[str, object]:
+        active_cameras = sum(1 for w in self.workers.values() if w.is_running)
+        events_generated = sum(w.events_generated for w in self.workers.values())
+        events_delivered = (
+            sum(w.events_delivered for w in self.workers.values()) + self.replayed_delivered_total
+        )
+        events_pending = (
+            sum(w.queued_event_count for w in self.workers.values())
+            + self.ingest_client.pending_count()
+        )
+        rejected_on_disk = len(self.ingest_client.permanent_rejections())
+        events_permanently_rejected = max(
+            sum(w.events_permanently_rejected for w in self.workers.values())
+            + self.replayed_rejected_total,
+            rejected_on_disk,
+        )
+        return {
+            "status": "Healthy",
+            "activeCameras": active_cameras,
+            "modelLoaded": self.model_loaded,
+            "events_generated": events_generated,
+            "events_delivered": events_delivered,
+            "events_pending": events_pending,
+            "events_permanently_rejected": events_permanently_rejected,
+        }
+
 
 def create_app(
     settings: Settings | None = None,
@@ -95,29 +159,71 @@ def create_app(
     async def lifespan(app: FastAPI):
         if load_model_on_startup and state.yolo_detector is not None and state.weights_path.exists():
             try:
-                state.yolo_detector.load()
+                await asyncio.to_thread(state.yolo_detector.load)
             except Exception:
                 logger.exception("Failed to eagerly load YOLO PPE weights on startup")
-        yield
-        for worker in list(state.workers.values()):
-            await worker.stop()
+
+        # Immediately recover any events spooled prior to restart
+        try:
+            await state.run_spool_replay()
+        except Exception:
+            logger.exception("Initial startup spool replay failed")
+
+        spool_stop_event = asyncio.Event()
+
+        async def _spool_replay_loop() -> None:
+            interval = state.settings.spool_replay_interval_seconds
+            while not spool_stop_event.is_set():
+                try:
+                    await asyncio.wait_for(spool_stop_event.wait(), timeout=interval)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    await state.run_spool_replay()
+                except Exception:
+                    logger.exception("Periodic spool replay cycle failed")
+
+        spool_task = asyncio.create_task(_spool_replay_loop(), name="spool-replay-loop")
+        try:
+            yield
+        finally:
+            spool_stop_event.set()
+            spool_task.cancel()
+            try:
+                await spool_task
+            except asyncio.CancelledError:
+                pass
+            for worker in list(state.workers.values()):
+                await worker.stop()
 
     app = FastAPI(
         title="SafeZone Vision AI Service",
-        version="0.3.0",
+        version="0.3.1",
         lifespan=lifespan,
     )
     app.state.service = state
 
     def verify_stream_token(
         x_stream_token: str | None = Header(default=None, alias="X-Stream-Token"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
         token: str | None = Query(default=None),
     ) -> None:
-        expected = state.settings.stream_api_token
+        expected = (state.settings.stream_api_token or "").strip()
         if not expected:
+            if state.settings.require_auth:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="AI service authentication is required but STREAM_API_TOKEN is not configured.",
+                )
             return
-        provided = x_stream_token or token
-        if provided != expected:
+
+        bearer_token: str | None = None
+        if authorization and authorization.lower().startswith("bearer "):
+            bearer_token = authorization[7:].strip()
+
+        provided = x_stream_token or bearer_token or token
+        if not provided or not hmac.compare_digest(provided, expected):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing stream API token.",
@@ -125,12 +231,7 @@ def create_app(
 
     @app.get("/health")
     async def health():
-        active_cameras = sum(1 for w in state.workers.values() if w.is_running)
-        return {
-            "status": "Healthy",
-            "activeCameras": active_cameras,
-            "modelLoaded": state.model_loaded,
-        }
+        return state.health_payload()
 
     @app.get("/model/info")
     async def model_info():
@@ -140,9 +241,21 @@ def create_app(
             runtime_class_names=state.runtime_class_names,
         )
 
+    @app.get("/spool/status")
+    async def spool_status(_auth: None = Depends(verify_stream_token)):
+        return state.spool_status_payload()
+
+    @app.post("/spool/replay")
+    async def spool_replay(_auth: None = Depends(verify_stream_token)):
+        result = await state.run_spool_replay()
+        payload = state.spool_status_payload()
+        payload["replayedDeliveredCount"] = result.delivered_count
+        payload["replayedPermanentlyRejectedCount"] = result.permanently_rejected_count
+        return payload
+
     @app.get("/cameras", response_model=list[CameraStatusResponse])
     async def list_cameras(_auth: None = Depends(verify_stream_token)):
-        return [worker.status() for worker in state.workers.values()]
+        return [state.camera_status(worker) for worker in state.workers.values()]
 
     @app.post("/cameras/{camera_id}/start", response_model=CameraStatusResponse)
     async def start_camera(
@@ -150,6 +263,19 @@ def create_app(
         request: CameraStartRequest,
         _auth: None = Depends(verify_stream_token),
     ):
+        provided_key = request.camera_api_key.strip() if request.camera_api_key else ""
+        resolved_api_key = provided_key or state.camera_api_keys.get(camera_id, "")
+        if not resolved_api_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"No camera API key provided in request or configured in CAMERA_API_KEYS_JSON "
+                    f"for camera '{camera_id}'."
+                ),
+            )
+
+        state.camera_api_keys[camera_id] = resolved_api_key
+
         existing = state.workers.get(camera_id)
         if existing is not None:
             await existing.stop()
@@ -158,7 +284,7 @@ def create_app(
             camera_id=camera_id,
             source_type=request.source_type,
             source_uri=request.source_uri,
-            camera_api_key=request.camera_api_key,
+            camera_api_key=resolved_api_key,
             zones=request.zones,
             detector=state.detector,
             ingest_client=state.ingest_client,
@@ -169,7 +295,7 @@ def create_app(
         )
         state.workers[camera_id] = worker
         await worker.start()
-        return worker.status()
+        return state.camera_status(worker)
 
     @app.post("/cameras/{camera_id}/stop", response_model=CameraStatusResponse)
     async def stop_camera(
@@ -183,7 +309,7 @@ def create_app(
                 detail=f"Camera '{camera_id}' is not registered.",
             )
         await worker.stop()
-        return worker.status()
+        return state.camera_status(worker)
 
     @app.put("/cameras/{camera_id}/zones", response_model=CameraStatusResponse)
     async def update_camera_zones(
@@ -198,7 +324,7 @@ def create_app(
                 detail=f"Camera '{camera_id}' is not registered.",
             )
         worker.update_zones(zones)
-        return worker.status()
+        return state.camera_status(worker)
 
     @app.get("/streams/{camera_id}/mjpeg")
     async def stream_mjpeg(

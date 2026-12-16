@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -17,12 +18,12 @@ logger = logging.getLogger(__name__)
 
 
 class YoloPpeDetector:
-    """Ultralytics YOLOv8 PPE detector wrapper mapping raw labels to canonical labels."""
+    """Thread-safe Ultralytics YOLOv8 PPE detector wrapper mapping raw labels to canonical labels."""
 
     def __init__(
         self,
         weights_path: Path,
-        confidence_threshold: float = 0.35,
+        confidence_threshold: float = 0.25,
         repo_id: str = VERIFIED_PPE_MODEL.repo_id,
         filename: str = VERIFIED_PPE_MODEL.filename,
         auto_download: bool = False,
@@ -32,6 +33,7 @@ class YoloPpeDetector:
         self._repo_id = repo_id
         self._filename = filename
         self._auto_download = auto_download
+        self._lock = threading.Lock()
         self._model: YOLO | None = None
         self._class_names: dict[int, str] | None = None
 
@@ -44,47 +46,49 @@ class YoloPpeDetector:
         return self._class_names
 
     def load(self) -> None:
-        if self._model is not None:
-            return
-        if not self._weights_path.exists():
-            if self._auto_download:
-                ensure_model_weights(self._weights_path, self._repo_id, self._filename)
-            else:
-                raise FileNotFoundError(
-                    f"YOLO PPE weights not found at '{self._weights_path}'. "
-                    f"Download '{self._filename}' from '{self._repo_id}' first."
-                )
+        with self._lock:
+            if self._model is not None:
+                return
+            if not self._weights_path.exists():
+                if self._auto_download:
+                    ensure_model_weights(self._weights_path, self._repo_id, self._filename)
+                else:
+                    raise FileNotFoundError(
+                        f"YOLO PPE weights not found at '{self._weights_path}'. "
+                        f"Download '{self._filename}' from '{self._repo_id}' first."
+                    )
 
-        self._model = YOLO(str(self._weights_path))
-        self._class_names = {int(k): str(v) for k, v in self._model.names.items()}
-        logger.info(
-            "Loaded YOLO PPE model from %s with %d classes",
-            self._weights_path,
-            len(self._class_names),
-        )
+            self._model = YOLO(str(self._weights_path))
+            self._class_names = {int(k): str(v) for k, v in self._model.names.items()}
+            logger.info(
+                "Loaded YOLO PPE model from %s with %d classes",
+                self._weights_path,
+                len(self._class_names),
+            )
 
     def detect(self, frame: np.ndarray, frame_index: int = 0) -> list[Detection]:
         if self._model is None:
             self.load()
-        assert self._model is not None
 
-        results = self._model.predict(
-            source=frame,
-            conf=self._confidence_threshold,
-            verbose=False,
-        )
-        if not results:
-            return []
+        with self._lock:
+            assert self._model is not None
+            results = self._model.predict(
+                source=frame,
+                conf=self._confidence_threshold,
+                verbose=False,
+            )
+            if not results:
+                return []
 
-        result = results[0]
-        names = result.names or self._class_names or {}
-        boxes = result.boxes
-        if boxes is None or len(boxes) == 0:
-            return []
+            result = results[0]
+            names = dict(result.names or self._class_names or {})
+            boxes = result.boxes
+            if boxes is None or len(boxes) == 0:
+                return []
 
-        xyxy_list = boxes.xyxy.cpu().numpy().tolist()
-        conf_list = boxes.conf.cpu().numpy().tolist()
-        cls_list = boxes.cls.cpu().numpy().tolist()
+            xyxy_list = boxes.xyxy.cpu().numpy().tolist()
+            conf_list = boxes.conf.cpu().numpy().tolist()
+            cls_list = boxes.cls.cpu().numpy().tolist()
 
         detections: list[Detection] = []
         for coords, conf, cls_id in zip(xyxy_list, conf_list, cls_list):

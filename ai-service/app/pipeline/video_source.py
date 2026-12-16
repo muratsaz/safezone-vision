@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterator
@@ -26,7 +27,7 @@ def mask_source_uri(uri: str) -> str:
 
 @dataclass(frozen=True)
 class VideoFrame:
-    """Single video frame paired with its deterministic timeline timestamp."""
+    """Single video frame paired with its timeline timestamp and UTC event timestamp."""
 
     frame_index: int
     timeline_seconds: float
@@ -35,17 +36,34 @@ class VideoFrame:
 
 
 class BaseVideoSource:
-    """Iterator interface yielding VideoFrame instances."""
+    """Frame source interface supporting both blocking step reads (`next_frame`) and iteration (`frames`)."""
+
+    def __init__(self) -> None:
+        self._iter: Iterator[VideoFrame] | None = None
+
+    def next_frame(self) -> VideoFrame | None:
+        """Read the next frame synchronously (suitable for `asyncio.to_thread`), or None on EOF."""
+        if self._iter is None:
+            self._iter = iter(self.frames())
+        return next(self._iter, None)
 
     def frames(self) -> Iterator[VideoFrame]:
         raise NotImplementedError
 
     def close(self) -> None:
-        pass
+        self._iter = None
 
 
 class OpenCvVideoSource(BaseVideoSource):
-    """OpenCV-backed source supporting local video files, webcams, and RTSP streams."""
+    """
+    OpenCV-backed source supporting local video files, webcams, and RTSP streams.
+
+    Clock rules:
+    - `video_file`: deterministic video timeline (`frame_index / fps`) and
+      `occurred_at_utc = start_utc + timedelta(seconds=timeline_seconds)`.
+    - `webcam` / `rtsp` (live): real elapsed monotonic time (`time.monotonic() - start_monotonic`)
+      and real UTC timestamp (`datetime.now(timezone.utc)`).
+    """
 
     def __init__(
         self,
@@ -55,12 +73,17 @@ class OpenCvVideoSource(BaseVideoSource):
         loop_video: bool = False,
         start_utc: datetime | None = None,
     ) -> None:
+        super().__init__()
         self._source_type = source_type
         self._source_uri = source_uri
         self._fps_override = fps_override
         self._loop_video = loop_video
         self._start_utc = start_utc or datetime.now(timezone.utc)
         self._cap: cv2.VideoCapture | None = None
+        self._fps: float = 25.0
+        self._frame_index: int = 0
+        self._start_monotonic: float | None = None
+        self._opened: bool = False
 
     def _open_capture(self) -> cv2.VideoCapture:
         if self._source_type == "webcam":
@@ -74,34 +97,52 @@ class OpenCvVideoSource(BaseVideoSource):
             raise RuntimeError(f"Failed to open {self._source_type} source '{masked}'.")
         return cap
 
-    def frames(self) -> Iterator[VideoFrame]:
-        self._cap = self._open_capture()
-        raw_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        fps = self._fps_override or (raw_fps if raw_fps > 0.1 else 25.0)
+    def next_frame(self) -> VideoFrame | None:
+        if not self._opened:
+            self._cap = self._open_capture()
+            raw_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            self._fps = self._fps_override or (raw_fps if raw_fps > 0.1 else 25.0)
+            self._start_monotonic = time.monotonic()
+            self._frame_index = 0
+            self._opened = True
 
-        frame_index = 0
-        try:
-            while True:
+        if self._cap is None:
+            return None
+
+        ok, frame = self._cap.read()
+        if not ok or frame is None:
+            if self._source_type == "video_file" and self._loop_video:
+                self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 ok, frame = self._cap.read()
                 if not ok or frame is None:
-                    if self._source_type == "video_file" and self._loop_video:
-                        self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                        ok, frame = self._cap.read()
-                        if not ok or frame is None:
-                            break
-                    else:
-                        break
+                    return None
+            else:
+                return None
 
-                # For video files (and deterministic frame indexing), timeline is strictly frame_index / fps
-                timeline_seconds = frame_index / fps
-                occurred_at_utc = self._start_utc + timedelta(seconds=timeline_seconds)
-                yield VideoFrame(
-                    frame_index=frame_index,
-                    timeline_seconds=timeline_seconds,
-                    occurred_at_utc=occurred_at_utc,
-                    image=frame,
-                )
-                frame_index += 1
+        if self._source_type == "video_file":
+            timeline_seconds = self._frame_index / self._fps
+            occurred_at_utc = self._start_utc + timedelta(seconds=timeline_seconds)
+        else:
+            assert self._start_monotonic is not None
+            timeline_seconds = max(0.0, time.monotonic() - self._start_monotonic)
+            occurred_at_utc = datetime.now(timezone.utc)
+
+        vf = VideoFrame(
+            frame_index=self._frame_index,
+            timeline_seconds=timeline_seconds,
+            occurred_at_utc=occurred_at_utc,
+            image=frame,
+        )
+        self._frame_index += 1
+        return vf
+
+    def frames(self) -> Iterator[VideoFrame]:
+        try:
+            while True:
+                vf = self.next_frame()
+                if vf is None:
+                    break
+                yield vf
         finally:
             self.close()
 
@@ -109,6 +150,7 @@ class OpenCvVideoSource(BaseVideoSource):
         if self._cap is not None:
             self._cap.release()
             self._cap = None
+        self._opened = False
 
 
 class SyntheticVideoSource(BaseVideoSource):
@@ -126,35 +168,49 @@ class SyntheticVideoSource(BaseVideoSource):
         start_utc: datetime | None = None,
         frame_renderer: Callable[[int, np.ndarray], None] | None = None,
     ) -> None:
+        super().__init__()
         self._num_frames = num_frames
         self._fps = fps
         self._width = width
         self._height = height
         self._start_utc = start_utc or datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
         self._frame_renderer = frame_renderer
+        self._next_idx = 0
+
+    def next_frame(self) -> VideoFrame | None:
+        if self._next_idx >= self._num_frames:
+            return None
+        idx = self._next_idx
+        self._next_idx += 1
+
+        img = np.zeros((self._height, self._width, 3), dtype=np.uint8)
+        img[:] = (30, 35, 42)
+        if self._frame_renderer is not None:
+            self._frame_renderer(idx, img)
+        else:
+            cv2.putText(
+                img,
+                f"SafeZone Synthetic Frame {idx}",
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (200, 220, 240),
+                2,
+                cv2.LINE_AA,
+            )
+        timeline_seconds = idx / self._fps
+        occurred_at_utc = self._start_utc + timedelta(seconds=timeline_seconds)
+        return VideoFrame(
+            frame_index=idx,
+            timeline_seconds=timeline_seconds,
+            occurred_at_utc=occurred_at_utc,
+            image=img,
+        )
 
     def frames(self) -> Iterator[VideoFrame]:
-        for idx in range(self._num_frames):
-            img = np.zeros((self._height, self._width, 3), dtype=np.uint8)
-            img[:] = (30, 35, 42)
-            if self._frame_renderer is not None:
-                self._frame_renderer(idx, img)
-            else:
-                cv2.putText(
-                    img,
-                    f"SafeZone Synthetic Frame {idx}",
-                    (20, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (200, 220, 240),
-                    2,
-                    cv2.LINE_AA,
-                )
-            timeline_seconds = idx / self._fps
-            occurred_at_utc = self._start_utc + timedelta(seconds=timeline_seconds)
-            yield VideoFrame(
-                frame_index=idx,
-                timeline_seconds=timeline_seconds,
-                occurred_at_utc=occurred_at_utc,
-                image=img,
-            )
+        self._next_idx = 0
+        while True:
+            vf = self.next_frame()
+            if vf is None:
+                break
+            yield vf

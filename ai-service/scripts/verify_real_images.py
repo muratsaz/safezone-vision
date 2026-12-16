@@ -9,12 +9,14 @@ AI_SERVICE_ROOT = Path(__file__).resolve().parent.parent
 if str(AI_SERVICE_ROOT) not in sys.path:
     sys.path.insert(0, str(AI_SERVICE_ROOT))
 
+from app.config import Settings
 from app.vision.detector import YoloPpeDetector
 from app.vision.ppe_evaluator import PersonPpeEvaluator
 from app.vision.tracker import PersonTracker
 
 
 def main() -> int:
+    settings = Settings()
     weights_path = AI_SERVICE_ROOT / "weights" / "best.pt"
     fixtures_dir = AI_SERVICE_ROOT / "tests" / "fixtures" / "real_images"
 
@@ -27,11 +29,15 @@ def main() -> int:
         print(f"ERROR: No .jpg fixture images found in {fixtures_dir}")
         return 1
 
-    detector = YoloPpeDetector(weights_path=weights_path, confidence_threshold=0.25)
+    detector = YoloPpeDetector(
+        weights_path=weights_path,
+        confidence_threshold=settings.confidence_threshold,
+    )
     detector.load()
     evaluator = PersonPpeEvaluator()
 
     print(f"Loaded verified YOLO PPE model: {weights_path}")
+    print(f"Confidence threshold (from Settings): {settings.confidence_threshold}")
     print(f"Classes: {detector.class_names}")
     print("=" * 80)
 
