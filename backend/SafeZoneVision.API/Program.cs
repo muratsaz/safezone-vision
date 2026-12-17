@@ -7,6 +7,7 @@ using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 using SafeZoneVision.API.Hubs;
 using SafeZoneVision.API.Middleware;
+using SafeZoneVision.API.Options;
 using SafeZoneVision.API.Security;
 using SafeZoneVision.API.Services;
 using SafeZoneVision.Application;
@@ -57,6 +58,49 @@ builder.Services.AddSignalR()
 
 builder.Services.AddSingleton<IViolationNotifier, SignalRViolationNotifier>();
 
+builder.Services.Configure<AiServiceOptions>(builder.Configuration.GetSection(AiServiceOptions.SectionName));
+AiServiceOptions aiServiceOptions = builder.Configuration
+    .GetSection(AiServiceOptions.SectionName)
+    .Get<AiServiceOptions>() ?? new AiServiceOptions();
+int aiTimeoutSeconds = Math.Clamp(aiServiceOptions.TimeoutSeconds, 1, 120);
+
+builder.Services.AddHttpClient<IAiServiceGateway, AiServiceGateway>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(aiTimeoutSeconds);
+});
+
+builder.Services.AddHttpClient(AiServiceGateway.StreamHttpClientName, client =>
+{
+    client.Timeout = Timeout.InfiniteTimeSpan;
+});
+
+string[] allowedCorsOrigins = builder.Configuration
+    .GetSection("Cors:AllowedOrigins")
+    .Get<string[]>()?
+    .Where(origin => !string.IsNullOrWhiteSpace(origin))
+    .Select(origin => origin.Trim().TrimEnd('/'))
+    .Distinct(StringComparer.OrdinalIgnoreCase)
+    .ToArray()
+    ?? Array.Empty<string>();
+
+if (allowedCorsOrigins.Length == 0)
+{
+    allowedCorsOrigins = new[] { "http://127.0.0.1:5173", "http://localhost:5173" };
+}
+
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("FrontendCors", policy =>
+    {
+        policy
+            .WithOrigins(allowedCorsOrigins)
+            .AllowAnyHeader()
+            .AllowAnyMethod()
+            .AllowCredentials()
+            .WithExposedHeaders("X-Ai-Sync-Status", "X-Ai-Sync-Message");
+    });
+});
+
 JwtOptions jwtOptions = builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>() ?? new JwtOptions();
 
 if (!seedOnly)
@@ -100,10 +144,21 @@ builder.Services
             OnMessageReceived = context =>
             {
                 if (string.IsNullOrEmpty(context.Token)
-                    && context.HttpContext.Request.Path.StartsWithSegments("/hubs")
-                    && context.Request.Query.TryGetValue("access_token", out var accessToken))
+                    && string.IsNullOrWhiteSpace(context.Request.Headers.Authorization))
                 {
-                    context.Token = accessToken;
+                    PathString path = context.HttpContext.Request.Path;
+                    bool isAllowedQueryTokenPath =
+                        path.StartsWithSegments("/hubs")
+                        || (path.StartsWithSegments("/api/cameras")
+                            && path.Value is not null
+                            && path.Value.EndsWith("/stream/mjpeg", StringComparison.OrdinalIgnoreCase));
+
+                    if (isAllowedQueryTokenPath
+                        && context.Request.Query.TryGetValue("access_token", out var accessToken)
+                        && !string.IsNullOrWhiteSpace(accessToken))
+                    {
+                        context.Token = accessToken;
+                    }
                 }
 
                 return Task.CompletedTask;
@@ -225,6 +280,7 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
+app.UseCors("FrontendCors");
 app.UseAuthentication();
 app.UseAuthorization();
 

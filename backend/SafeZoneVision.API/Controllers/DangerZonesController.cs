@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SafeZoneVision.API.Security;
+using SafeZoneVision.API.Services;
 using SafeZoneVision.Application.Common.Exceptions;
 using SafeZoneVision.Application.Common.Extensions;
 using SafeZoneVision.Application.Contracts.DangerZones;
@@ -22,10 +23,12 @@ public sealed class DangerZonesController : ControllerBase
     };
 
     private readonly SafeZoneDbContext _dbContext;
+    private readonly IAiServiceGateway _aiGateway;
 
-    public DangerZonesController(SafeZoneDbContext dbContext)
+    public DangerZonesController(SafeZoneDbContext dbContext, IAiServiceGateway aiGateway)
     {
         _dbContext = dbContext;
+        _aiGateway = aiGateway;
     }
 
     [HttpGet("api/cameras/{cameraId:guid}/danger-zones")]
@@ -128,6 +131,8 @@ public sealed class DangerZonesController : ControllerBase
         _dbContext.DangerZones.Add(zone);
         await _dbContext.SaveChangesAsync(cancellationToken);
 
+        await SyncCameraZonesToAiAsync(camera.Id, cancellationToken);
+
         zone.Camera = camera;
         DangerZoneDto dto = MapToDto(zone);
 
@@ -162,6 +167,7 @@ public sealed class DangerZonesController : ControllerBase
         zone.PolygonCoordinatesJson = SerializePolygon(request.Polygon);
 
         await _dbContext.SaveChangesAsync(cancellationToken);
+        await SyncCameraZonesToAiAsync(zone.CameraId, cancellationToken);
         return Ok(MapToDto(zone));
     }
 
@@ -184,7 +190,25 @@ public sealed class DangerZonesController : ControllerBase
         zone.DeletedAtUtc = DateTime.UtcNow;
 
         await _dbContext.SaveChangesAsync(cancellationToken);
+        await SyncCameraZonesToAiAsync(zone.CameraId, cancellationToken);
         return NoContent();
+    }
+
+    private async Task SyncCameraZonesToAiAsync(Guid cameraId, CancellationToken cancellationToken)
+    {
+        List<DangerZone> activeZones = await _dbContext.DangerZones
+            .AsNoTracking()
+            .WhereNotDeleted()
+            .Include(z => z.Camera)
+            .Where(z => z.CameraId == cameraId && z.IsActive)
+            .OrderBy(z => z.Name)
+            .ToListAsync(cancellationToken);
+
+        List<DangerZoneDto> activeDtos = activeZones.Select(MapToDto).ToList();
+        AiZoneSyncResultDto syncResult = await _aiGateway.SyncCameraZonesAsync(cameraId, activeDtos, cancellationToken);
+
+        Response.Headers["X-Ai-Sync-Status"] = syncResult.Status;
+        Response.Headers["X-Ai-Sync-Message"] = Uri.EscapeDataString(syncResult.Message);
     }
 
     private static string SerializePolygon(IReadOnlyList<PolygonPointDto> polygon)
