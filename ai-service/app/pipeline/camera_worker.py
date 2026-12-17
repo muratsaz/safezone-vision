@@ -20,6 +20,7 @@ from app.models import (
 )
 from app.pipeline.video_source import (
     BaseVideoSource,
+    LiveStreamReadError,
     OpenCvVideoSource,
     SyntheticVideoSource,
     VideoFrame,
@@ -63,6 +64,7 @@ class CameraWorker:
         loop_video: bool = False,
         video_source: BaseVideoSource | None = None,
         frame_delay_seconds: float = 0.0,
+        reconnect_delay_seconds: float = 2.0,
     ) -> None:
         self.camera_id = camera_id
         self.source_type = source_type
@@ -76,6 +78,7 @@ class CameraWorker:
         self._loop_video = loop_video
         self._custom_source = video_source
         self._frame_delay_seconds = frame_delay_seconds
+        self._reconnect_delay_seconds = max(0.01, reconnect_delay_seconds)
 
         self._tracker = PersonTracker()
         self._ppe_evaluator = PersonPpeEvaluator()
@@ -87,6 +90,8 @@ class CameraWorker:
         self._in_flight_event: ViolationEventRecord | None = None
         self._stop_event = asyncio.Event()
         self._running = False
+        self._connection_state: str = "idle"
+        self._reconnect_attempts: int = 0
         self._frames_processed = 0
         self._events_generated = 0
         self._events_delivered = 0
@@ -147,6 +152,8 @@ class CameraWorker:
             source_type=self.source_type,
             source_uri=self.masked_source_uri,
             running=self._running,
+            connection_state=self._connection_state,  # type: ignore[arg-type]
+            reconnect_attempts=self._reconnect_attempts,
             frames_processed=self._frames_processed,
             events_generated=self._events_generated,
             events_delivered=self._events_delivered + replayed_delivered,
@@ -176,6 +183,8 @@ class CameraWorker:
             return
         self._stop_event.clear()
         self._last_error = None
+        self._reconnect_attempts = 0
+        self._connection_state = "connected"
         self._running = True
         self._delivery_task = asyncio.create_task(
             self._delivery_loop(),
@@ -208,6 +217,7 @@ class CameraWorker:
 
         self._spool_remaining_queue()
         self._running = False
+        self._connection_state = "stopped"
         async with self._frame_condition:
             self._frame_condition.notify_all()
 
@@ -352,6 +362,7 @@ class CameraWorker:
 
     async def _run_loop(self) -> None:
         source = self._build_source()
+        is_live = self.source_type in ("rtsp", "webcam")
         logger.info(
             "Starting camera worker %s (%s: %s)",
             self.camera_id,
@@ -360,9 +371,60 @@ class CameraWorker:
         )
         try:
             while not self._stop_event.is_set():
-                video_frame = await asyncio.to_thread(source.next_frame)
-                if video_frame is None or self._stop_event.is_set():
+                try:
+                    video_frame = await asyncio.to_thread(source.next_frame)
+                except LiveStreamReadError as exc:
+                    if not is_live:
+                        raise
+                    self._connection_state = "reconnecting"
+                    self._reconnect_attempts += 1
+                    self._last_error = str(exc)
+                    logger.warning(
+                        "Live stream interrupted for camera %s (%s); reconnect attempt #%d in %.2fs: %s",
+                        self.camera_id,
+                        self.masked_source_uri,
+                        self._reconnect_attempts,
+                        self._reconnect_delay_seconds,
+                        exc,
+                    )
+                    await asyncio.to_thread(source.close)
+                    try:
+                        await asyncio.wait_for(
+                            self._stop_event.wait(),
+                            timeout=self._reconnect_delay_seconds,
+                        )
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+
+                if video_frame is None:
+                    if is_live and not self._stop_event.is_set():
+                        self._connection_state = "reconnecting"
+                        self._reconnect_attempts += 1
+                        self._last_error = f"Live {self.source_type} stream returned no frame; attempting reconnect."
+                        logger.warning(
+                            "Live stream returned EOF/empty frame for camera %s (%s); reconnect attempt #%d in %.2fs",
+                            self.camera_id,
+                            self.masked_source_uri,
+                            self._reconnect_attempts,
+                            self._reconnect_delay_seconds,
+                        )
+                        await asyncio.to_thread(source.close)
+                        try:
+                            await asyncio.wait_for(
+                                self._stop_event.wait(),
+                                timeout=self._reconnect_delay_seconds,
+                            )
+                            break
+                        except asyncio.TimeoutError:
+                            continue
                     break
+
+                if self._stop_event.is_set():
+                    break
+
+                self._connection_state = "connected"
+                self._last_error = None
                 await self.process_frame(video_frame)
                 if self._frame_delay_seconds > 0:
                     try:
@@ -375,6 +437,7 @@ class CameraWorker:
                 else:
                     await asyncio.sleep(0)
         except Exception as exc:
+            self._connection_state = "disconnected"
             self._last_error = f"{type(exc).__name__}: {exc}"
             logger.exception(
                 "Camera worker %s (%s) stopped with error",
@@ -384,6 +447,8 @@ class CameraWorker:
         finally:
             await asyncio.to_thread(source.close)
             self._running = False
+            if self._connection_state != "disconnected":
+                self._connection_state = "stopped"
             # Signal delivery loop to exit after draining already-queued items
             self._delivery_queue.put_nowait(None)
             async with self._frame_condition:

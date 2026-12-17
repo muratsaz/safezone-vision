@@ -35,6 +35,10 @@ class VideoFrame:
     image: np.ndarray
 
 
+class LiveStreamReadError(RuntimeError):
+    """Raised when a live RTSP or webcam source fails to open or transiently fails to read a frame."""
+
+
 class BaseVideoSource:
     """Frame source interface supporting both blocking step reads (`next_frame`) and iteration (`frames`)."""
 
@@ -85,6 +89,10 @@ class OpenCvVideoSource(BaseVideoSource):
         self._start_monotonic: float | None = None
         self._opened: bool = False
 
+    @property
+    def is_live(self) -> bool:
+        return self._source_type in ("rtsp", "webcam")
+
     def _open_capture(self) -> cv2.VideoCapture:
         if self._source_type == "webcam":
             target: int | str = int(self._source_uri) if self._source_uri.isdigit() else self._source_uri
@@ -94,6 +102,8 @@ class OpenCvVideoSource(BaseVideoSource):
         cap = cv2.VideoCapture(target)
         if not cap.isOpened():
             masked = mask_source_uri(self._source_uri)
+            if self.is_live:
+                raise LiveStreamReadError(f"Failed to open live {self._source_type} source '{masked}'.")
             raise RuntimeError(f"Failed to open {self._source_type} source '{masked}'.")
         return cap
 
@@ -102,11 +112,16 @@ class OpenCvVideoSource(BaseVideoSource):
             self._cap = self._open_capture()
             raw_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
             self._fps = self._fps_override or (raw_fps if raw_fps > 0.1 else 25.0)
-            self._start_monotonic = time.monotonic()
-            self._frame_index = 0
+            if self._start_monotonic is None:
+                self._start_monotonic = time.monotonic()
+            if not self.is_live:
+                self._frame_index = 0
             self._opened = True
 
         if self._cap is None:
+            if self.is_live:
+                masked = mask_source_uri(self._source_uri)
+                raise LiveStreamReadError(f"Live {self._source_type} capture is closed for '{masked}'.")
             return None
 
         ok, frame = self._cap.read()
@@ -116,6 +131,9 @@ class OpenCvVideoSource(BaseVideoSource):
                 ok, frame = self._cap.read()
                 if not ok or frame is None:
                     return None
+            elif self.is_live:
+                masked = mask_source_uri(self._source_uri)
+                raise LiveStreamReadError(f"Transient read failure from live {self._source_type} source '{masked}'.")
             else:
                 return None
 

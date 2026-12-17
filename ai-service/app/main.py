@@ -292,6 +292,7 @@ def create_app(
             jpeg_quality=state.settings.jpeg_quality,
             fps_override=request.fps_override,
             loop_video=request.loop_video,
+            reconnect_delay_seconds=state.settings.rtsp_reconnect_delay_seconds,
         )
         state.workers[camera_id] = worker
         await worker.start()

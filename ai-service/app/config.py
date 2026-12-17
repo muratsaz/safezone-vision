@@ -65,6 +65,11 @@ class Settings(BaseSettings):
         ge=0.0,
         description="Episode deduplication grace period in seconds.",
     )
+    rtsp_reconnect_delay_seconds: float = Field(
+        default=2.0,
+        gt=0.0,
+        description="Delay in seconds before attempting to reconnect a live RTSP/webcam stream after a transient read failure.",
+    )
     jpeg_quality: int = Field(
         default=85,
         ge=30,

@@ -144,6 +144,8 @@ class CameraStatusResponse(BaseModel):
     source_type: str
     source_uri: str
     running: bool
+    connection_state: Literal["idle", "connected", "reconnecting", "disconnected", "stopped"] = "idle"
+    reconnect_attempts: int = 0
     frames_processed: int
     events_generated: int
     events_delivered: int
