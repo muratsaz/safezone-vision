@@ -216,6 +216,29 @@ Invoke-RestMethod -Method Get -Uri "$backend/api/violations?cameraId=$cameraId" 
 Write-Host "MJPEG Stream URL: $aiBase/streams/$cameraId/mjpeg?token=$($env:STREAM_API_TOKEN)"
 ```
 
+### 8. Yönetim ve İzleme Panelini Başlatma (`http://127.0.0.1:5173`)
+
+Backend API'nin AI servisine sunucu tarafı geçit üzerinden bağlanabilmesi için **Pencere 1 (Backend API)** oturumunda şu iki değişkenin ayarlı olduğundan emin olun:
+
+```powershell
+$env:AiService__BaseUrl = "http://127.0.0.1:8001"
+$env:AiService__StreamApiToken = "<SET_STRONG_STREAM_API_TOKEN>"
+```
+
+**Pencere 4 (Frontend Paneli)** — Depo kök dizininden:
+
+```powershell
+Push-Location frontend
+if (-not (Test-Path .env)) {
+    Copy-Item .env.example .env
+}
+npm install
+npm run dev
+Pop-Location
+```
+
+Tarayıcıda `http://127.0.0.1:5173` adresini açın ve giriş yapın. Vite geliştirme sunucusu `/api` ve `/hubs` (WebSocket/SignalR) isteklerini otomatik olarak `http://127.0.0.1:5080` adresine yönlendirir; AI servisi token'ı ve kamera API anahtarları hiçbir zaman tarayıcıya gönderilmez.
+
 ## Testleri Çalıştırma
 
 ```powershell
@@ -224,4 +247,10 @@ dotnet test backend/SafeZoneVision.sln
 
 # AI Service testleri
 ai-service\.venv\Scripts\python.exe -m pytest ai-service/tests -v
+
+# Frontend tip kontrolü ve üretim derlemesi
+Push-Location frontend
+npx tsc --noEmit
+npm run build
+Pop-Location
 ```
