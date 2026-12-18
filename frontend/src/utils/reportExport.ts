@@ -18,26 +18,74 @@ export interface ReportFilterSummary {
   status?: string;
 }
 
-const MAX_EXPORT_PAGES = 100;
+export const DEFAULT_MAX_EXPORT_RECORDS = 50_000;
+
+export class ExportLimitExceededError extends Error {
+  public readonly totalCount: number;
+  public readonly maxRecords: number;
+
+  constructor(totalCount: number, maxRecords: number) {
+    super(
+      `Seçili filtrelere uyan ${totalCount.toLocaleString('tr-TR')} kayıt, teknik dışa aktarım sınırını (${maxRecords.toLocaleString('tr-TR')}) aşıyor. Eksik rapor oluşturulmadı; lütfen tarih aralığını veya filtreleri daraltın.`
+    );
+    this.name = 'ExportLimitExceededError';
+    this.totalCount = totalCount;
+    this.maxRecords = maxRecords;
+  }
+}
+
+export interface FetchExportOptions {
+  maxRecords?: number;
+  pageSize?: number;
+  fetchPage?: (params: ViolationFilterParams) => Promise<{
+    items: ViolationEventDto[];
+    totalCount: number;
+    page: number;
+    pageSize: number;
+  }>;
+}
 
 export async function fetchAllFilteredViolations(
-  filters: ViolationFilterParams
+  filters: ViolationFilterParams,
+  options?: FetchExportOptions
 ): Promise<ViolationEventDto[]> {
+  const maxRecords = options?.maxRecords ?? DEFAULT_MAX_EXPORT_RECORDS;
+  const pageSize = options?.pageSize ?? 100;
+  const fetchPage = options?.fetchPage ?? ((p) => violationsApi.getPaged(p));
+
   const all: ViolationEventDto[] = [];
   let page = 1;
-  const pageSize = 100;
+  let expectedTotal: number | null = null;
 
-  while (page <= MAX_EXPORT_PAGES) {
-    const result = await violationsApi.getPaged({
+  while (true) {
+    const result = await fetchPage({
       ...filters,
       page,
       pageSize,
     });
+
+    if (expectedTotal === null) {
+      expectedTotal = result.totalCount;
+      if (expectedTotal > maxRecords) {
+        throw new ExportLimitExceededError(expectedTotal, maxRecords);
+      }
+    }
+
+    if (result.items.length === 0) {
+      break;
+    }
+
     all.push(...result.items);
-    if (all.length >= result.totalCount || result.items.length < pageSize) {
+    if (all.length >= expectedTotal) {
       break;
     }
     page += 1;
+  }
+
+  if (expectedTotal !== null && all.length < expectedTotal) {
+    throw new Error(
+      `Beklenen ${expectedTotal} kaydın yalnızca ${all.length} tanesi alınabildi. Eksik rapor oluşturulmadı; lütfen tekrar deneyin.`
+    );
   }
 
   return all;
@@ -72,12 +120,10 @@ function getFileDateStamp(): string {
   return `${y}${m}${d}_${hh}${mm}`;
 }
 
-export async function exportViolationsCsv(
-  filters: ViolationFilterParams,
+export function buildViolationsCsvContent(
+  rows: ViolationEventDto[],
   summary: ReportFilterSummary
-): Promise<number> {
-  const rows = await fetchAllFilteredViolations(filters);
-
+): string {
   const lines: string[] = [];
   lines.push(`# SafeZone Vision - İSG İhlal Raporu`);
   lines.push(`# Oluşturma Tarihi: ${formatDateTimeTr(new Date().toISOString())}`);
@@ -126,7 +172,16 @@ export async function exportViolationsCsv(
   }
 
   // UTF-8 BOM ensures Excel opens Turkish characters (ğ, ü, ş, ı, İ, ö, ç) cleanly
-  const csvContent = '\uFEFF' + lines.join('\r\n');
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+export async function exportViolationsCsv(
+  filters: ViolationFilterParams,
+  summary: ReportFilterSummary,
+  options?: FetchExportOptions
+): Promise<number> {
+  const rows = await fetchAllFilteredViolations(filters, options);
+  const csvContent = buildViolationsCsvContent(rows, summary);
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   triggerDownload(blob, `SafeZone_ISG_Raporu_${getFileDateStamp()}.csv`);
   return rows.length;
@@ -179,9 +234,10 @@ async function loadTurkishFonts(doc: jsPDF): Promise<void> {
 
 export async function exportViolationsPdf(
   filters: ViolationFilterParams,
-  summary: ReportFilterSummary
+  summary: ReportFilterSummary,
+  options?: FetchExportOptions
 ): Promise<number> {
-  const rows = await fetchAllFilteredViolations(filters);
+  const rows = await fetchAllFilteredViolations(filters, options);
 
   const doc = new jsPDF({
     orientation: 'landscape',

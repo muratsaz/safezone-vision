@@ -45,6 +45,7 @@ export const AnalyticsPage: React.FC = () => {
   const [exportingCsv, setExportingCsv] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   useEffect(() => {
     sitesApi.getAll(true).then(setSites).catch(() => setSites([]));
@@ -63,40 +64,43 @@ export const AnalyticsPage: React.FC = () => {
   }, [siteId, cameraId]);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
 
     const fromUtc = fromDate ? new Date(`${fromDate}T00:00:00Z`).toISOString() : undefined;
     const toUtc = toDate ? new Date(`${toDate}T23:59:59Z`).toISOString() : undefined;
+    const commonFilters = {
+      fromUtc,
+      toUtc,
+      siteId: siteId || undefined,
+      cameraId: cameraId || undefined,
+      violationType: violationType || undefined,
+      status: status || undefined,
+    };
 
     Promise.all([
-      violationsApi.getTrends({ fromUtc, toUtc, granularity }),
-      violationsApi.getSummaryByCamera({ fromUtc, toUtc }),
+      violationsApi.getTrends({ ...commonFilters, granularity }, controller.signal),
+      violationsApi.getSummaryByCamera(commonFilters, controller.signal),
     ])
       .then(([trendData, camData]) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setTrends(trendData);
         setCameraSummaries(camData);
       })
       .catch(() => {
-        if (active) setError('Analitik verileri yüklenemedi.');
+        if (!controller.signal.aborted) setError('Analitik verileri yüklenemedi.');
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [fromDate, toDate, granularity]);
+  }, [siteId, cameraId, fromDate, toDate, violationType, status, granularity]);
 
-  // Filter camera summary client-side when specific camera is selected
-  const displayedCameraSummaries = cameraId
-    ? cameraSummaries.filter((c) => c.cameraId === cameraId)
-    : siteId
-      ? cameraSummaries.filter((c) => cameras.some((cam) => cam.id === c.cameraId))
-      : cameraSummaries;
+  const displayedCameraSummaries = cameraSummaries;
 
   const totalViolations = trends.reduce((acc, b) => acc + b.totalCount, 0);
   const totalNoHelmet = trends.reduce((acc, b) => acc + b.noHelmetCount, 0);
@@ -148,12 +152,15 @@ export const AnalyticsPage: React.FC = () => {
   const handleExportCsv = async () => {
     setExportingCsv(true);
     setExportMessage(null);
+    setExportError(null);
     try {
       const { filters, summary } = buildExportArgs();
       const count = await exportViolationsCsv(filters, summary);
       setExportMessage(`CSV raporu başarıyla indirildi (${count} kayıt).`);
-    } catch {
-      setExportMessage('CSV raporu oluşturulurken hata oluştu.');
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : 'CSV raporu oluşturulurken hata oluştu.'
+      );
     } finally {
       setExportingCsv(false);
     }
@@ -162,12 +169,15 @@ export const AnalyticsPage: React.FC = () => {
   const handleExportPdf = async () => {
     setExportingPdf(true);
     setExportMessage(null);
+    setExportError(null);
     try {
       const { filters, summary } = buildExportArgs();
       const count = await exportViolationsPdf(filters, summary);
       setExportMessage(`PDF İSG raporu başarıyla indirildi (${count} kayıt).`);
-    } catch {
-      setExportMessage('PDF raporu oluşturulurken hata oluştu.');
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : 'PDF raporu oluşturulurken hata oluştu.'
+      );
     } finally {
       setExportingPdf(false);
     }
@@ -220,6 +230,12 @@ export const AnalyticsPage: React.FC = () => {
         <div className="flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-4 py-2.5 text-xs font-medium text-sky-800">
           <Download className="h-4 w-4 shrink-0" />
           <span>{exportMessage}</span>
+        </div>
+      )}
+
+      {exportError && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-900">
+          {exportError}
         </div>
       )}
 

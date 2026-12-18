@@ -222,11 +222,35 @@ public sealed class ViolationsController : ControllerBase
     public async Task<ActionResult<IReadOnlyList<CameraViolationSummaryDto>>> GetSummaryByCamera(
         [FromQuery] DateTime? fromUtc = null,
         [FromQuery] DateTime? toUtc = null,
+        [FromQuery] Guid? siteId = null,
+        [FromQuery] Guid? cameraId = null,
+        [FromQuery] ViolationType? violationType = null,
+        [FromQuery] ViolationStatus? status = null,
         CancellationToken cancellationToken = default)
     {
         ValidateDateRange(fromUtc, toUtc);
 
         IQueryable<ViolationEvent> query = _dbContext.ViolationEvents.AsNoTracking();
+
+        if (siteId.HasValue)
+        {
+            query = query.Where(v => v.Camera.SiteId == siteId.Value);
+        }
+
+        if (cameraId.HasValue)
+        {
+            query = query.Where(v => v.CameraId == cameraId.Value);
+        }
+
+        if (violationType.HasValue)
+        {
+            query = query.Where(v => v.ViolationType == violationType.Value);
+        }
+
+        if (status.HasValue)
+        {
+            query = query.Where(v => v.Status == status.Value);
+        }
 
         if (fromUtc.HasValue)
         {
@@ -279,6 +303,10 @@ public sealed class ViolationsController : ControllerBase
     public async Task<ActionResult<IReadOnlyList<ViolationTrendBucketDto>>> GetTrends(
         [FromQuery] DateTime? fromUtc = null,
         [FromQuery] DateTime? toUtc = null,
+        [FromQuery] Guid? siteId = null,
+        [FromQuery] Guid? cameraId = null,
+        [FromQuery] ViolationType? violationType = null,
+        [FromQuery] ViolationStatus? status = null,
         [FromQuery] string granularity = "daily",
         CancellationToken cancellationToken = default)
     {
@@ -295,6 +323,26 @@ public sealed class ViolationsController : ControllerBase
         }
 
         IQueryable<ViolationEvent> query = _dbContext.ViolationEvents.AsNoTracking();
+
+        if (siteId.HasValue)
+        {
+            query = query.Where(v => v.Camera.SiteId == siteId.Value);
+        }
+
+        if (cameraId.HasValue)
+        {
+            query = query.Where(v => v.CameraId == cameraId.Value);
+        }
+
+        if (violationType.HasValue)
+        {
+            query = query.Where(v => v.ViolationType == violationType.Value);
+        }
+
+        if (status.HasValue)
+        {
+            query = query.Where(v => v.Status == status.Value);
+        }
 
         if (fromUtc.HasValue)
         {
