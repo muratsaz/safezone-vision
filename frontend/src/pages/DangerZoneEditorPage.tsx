@@ -36,10 +36,15 @@ export const DangerZoneEditorPage: React.FC = () => {
   const [zones, setZones] = useState<DangerZoneDto[]>([]);
   const [loadingZones, setLoadingZones] = useState(false);
 
-  // Reference camera frame URL
+  // Reference camera frame URL & race-condition guards
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
   const [capturingFrame, setCapturingFrame] = useState(false);
   const frameUrlRef = useRef<string | null>(null);
+  const activeCameraIdRef = useRef<string>('');
+  const zoneAbortRef = useRef<AbortController | null>(null);
+  const frameAbortRef = useRef<AbortController | null>(null);
+  const zoneReqSeqRef = useRef<number>(0);
+  const frameReqSeqRef = useRef<number>(0);
 
   // Editor form state
   const [editingZoneId, setEditingZoneId] = useState<string | null>(null);
@@ -73,81 +78,120 @@ export const DangerZoneEditorPage: React.FC = () => {
       return;
     }
 
+    let cancelled = false;
     camerasApi
       .getAll({ siteId: selectedSiteId, includeInactive: true })
       .then((list) => {
+        if (cancelled) return;
         setCameras(list);
         setSelectedCameraId((prev) =>
           list.some((c) => c.id === prev) ? prev : list[0]?.id ?? ''
         );
       })
       .catch(() => {
+        if (cancelled) return;
         setCameras([]);
         setSelectedCameraId('');
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [selectedSiteId]);
 
-  // Load zones for selected camera
+  // Load zones for selected camera with abort + sequence guard
   const loadZones = useCallback(async (cameraId: string) => {
+    zoneAbortRef.current?.abort();
+    zoneAbortRef.current = null;
+
     if (!cameraId) {
       setZones([]);
+      setLoadingZones(false);
       return;
     }
+
+    const controller = new AbortController();
+    zoneAbortRef.current = controller;
+    const seq = ++zoneReqSeqRef.current;
     setLoadingZones(true);
+
     try {
-      const list = await dangerZonesApi.getByCamera(cameraId, true);
+      const list = await dangerZonesApi.getByCamera(cameraId, true, controller.signal);
+      if (
+        controller.signal.aborted ||
+        activeCameraIdRef.current !== cameraId ||
+        zoneReqSeqRef.current !== seq
+      ) {
+        return;
+      }
       setZones(list);
     } catch {
+      if (
+        controller.signal.aborted ||
+        activeCameraIdRef.current !== cameraId ||
+        zoneReqSeqRef.current !== seq
+      ) {
+        return;
+      }
       setZones([]);
     } finally {
-      setLoadingZones(false);
+      if (
+        !controller.signal.aborted &&
+        activeCameraIdRef.current === cameraId &&
+        zoneReqSeqRef.current === seq
+      ) {
+        setLoadingZones(false);
+      }
     }
   }, []);
 
-  useEffect(() => {
-    setEditingZoneId(null);
-    setZoneName('');
-    setZoneIsActive(true);
-    setPoints([]);
-    setIsClosed(false);
-    setValidationErrors([]);
-    setAiSyncBanner(null);
-
-    if (selectedCameraId) {
-      void loadZones(selectedCameraId);
-    } else {
-      setZones([]);
-    }
-  }, [selectedCameraId, loadZones]);
-
-  // Capture a single live reference frame from MJPEG stream if available
+  // Capture a single live reference frame from MJPEG stream with abort + sequence guard
   const captureSnapshotFromStream = useCallback(async (cameraId: string) => {
-    if (!cameraId) return;
-    setCapturingFrame(true);
+    frameAbortRef.current?.abort();
+    frameAbortRef.current = null;
+
+    if (!cameraId) {
+      setCapturingFrame(false);
+      return;
+    }
+
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 4000);
+    frameAbortRef.current = controller;
+    const seq = ++frameReqSeqRef.current;
+    setCapturingFrame(true);
+
+    const timeoutId = window.setTimeout(() => controller.abort(), 5000);
     const unregister = registerLogoutCleanup(() => controller.abort());
+
+    const isStale = () =>
+      controller.signal.aborted ||
+      activeCameraIdRef.current !== cameraId ||
+      frameReqSeqRef.current !== seq;
 
     try {
       const response = await fetchAuthorized(`/api/cameras/${cameraId}/stream/mjpeg`, {
         method: 'GET',
         signal: controller.signal,
       });
+      if (isStale()) return;
+
       if (!response.ok || !response.body) {
-        if (frameUrlRef.current) {
-          URL.revokeObjectURL(frameUrlRef.current);
-          frameUrlRef.current = null;
+        if (!isStale()) {
+          if (frameUrlRef.current) {
+            URL.revokeObjectURL(frameUrlRef.current);
+            frameUrlRef.current = null;
+          }
+          setFrameUrl(null);
         }
-        setFrameUrl(null);
         return;
       }
 
       const reader = response.body.getReader();
       let buffer = new Uint8Array(0);
 
-      while (!controller.signal.aborted) {
+      while (!isStale()) {
         const { done, value } = await reader.read();
-        if (done || !value) break;
+        if (done || !value || isStale()) break;
 
         const merged = new Uint8Array(buffer.length + value.length);
         merged.set(buffer, 0);
@@ -161,6 +205,10 @@ export const DangerZoneEditorPage: React.FC = () => {
             const jpeg = buffer.slice(soi, eoi + 2);
             const blob = new Blob([jpeg], { type: 'image/jpeg' });
             const nextUrl = URL.createObjectURL(blob);
+            if (isStale()) {
+              URL.revokeObjectURL(nextUrl);
+              break;
+            }
             if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
             frameUrlRef.current = nextUrl;
             setFrameUrl(nextUrl);
@@ -171,27 +219,56 @@ export const DangerZoneEditorPage: React.FC = () => {
         if (buffer.length > 3 * 1024 * 1024) break;
       }
     } catch {
-      // Stream unavailable/stopped -> keep clean 16:9 grid fallback
+      // Stream unavailable/stopped or aborted on camera switch -> ignore stale errors
     } finally {
       window.clearTimeout(timeoutId);
       unregister();
-      setCapturingFrame(false);
+      if (activeCameraIdRef.current === cameraId && frameReqSeqRef.current === seq) {
+        setCapturingFrame(false);
+      }
     }
   }, []);
 
+  // Immediately clear stale camera state & abort previous requests on camera change
   useEffect(() => {
+    activeCameraIdRef.current = selectedCameraId;
+    zoneAbortRef.current?.abort();
+    frameAbortRef.current?.abort();
+    zoneReqSeqRef.current += 1;
+    frameReqSeqRef.current += 1;
+
+    setZones([]);
     if (frameUrlRef.current) {
       URL.revokeObjectURL(frameUrlRef.current);
       frameUrlRef.current = null;
     }
     setFrameUrl(null);
+    setEditingZoneId(null);
+    setZoneName('');
+    setZoneIsActive(true);
+    setPoints([]);
+    setIsClosed(false);
+    setValidationErrors([]);
+    setAiSyncBanner(null);
+
     if (selectedCameraId) {
+      void loadZones(selectedCameraId);
       void captureSnapshotFromStream(selectedCameraId);
+    } else {
+      setLoadingZones(false);
+      setCapturingFrame(false);
     }
-  }, [selectedCameraId, captureSnapshotFromStream]);
+
+    return () => {
+      zoneAbortRef.current?.abort();
+      frameAbortRef.current?.abort();
+    };
+  }, [selectedCameraId, loadZones, captureSnapshotFromStream]);
 
   useEffect(() => {
     return () => {
+      zoneAbortRef.current?.abort();
+      frameAbortRef.current?.abort();
       if (frameUrlRef.current) {
         URL.revokeObjectURL(frameUrlRef.current);
       }
