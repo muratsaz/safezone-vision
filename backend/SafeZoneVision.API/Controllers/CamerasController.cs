@@ -207,8 +207,24 @@ public sealed class CamerasController : ControllerBase
         camera.SiteId = site.Id;
         camera.Name = request.Name.Trim();
         camera.SourceType = request.SourceType;
-        camera.SourceUri = request.SourceUri.Trim();
         camera.IsActive = request.IsActive;
+
+        if (!string.IsNullOrWhiteSpace(request.SourceUri))
+        {
+            string requestedUri = request.SourceUri.Trim();
+            string existingMaskedUri = UriCredentialMasker.MaskCredentials(camera.SourceUri);
+            bool existingHasCredentials = !string.Equals(camera.SourceUri, existingMaskedUri, StringComparison.Ordinal);
+
+            if (UriCredentialMasker.ContainsMaskedPlaceholder(requestedUri)
+                || (existingHasCredentials && string.Equals(requestedUri, existingMaskedUri, StringComparison.Ordinal)))
+            {
+                throw new BusinessValidationException(
+                    nameof(UpdateCameraRequest.SourceUri),
+                    "Maskelenmiş kaynak adresi gerçek adresin üzerine yazılamaz. Mevcut adresi korumak için SourceUri alanını boş bırakın veya yeni bir adres girin.");
+            }
+
+            camera.SourceUri = requestedUri;
+        }
 
         await _dbContext.SaveChangesAsync(cancellationToken);
 

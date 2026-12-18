@@ -147,7 +147,8 @@ export const AdminManagementPage: React.FC = () => {
     setCamSiteId(cam.siteId);
     setCamName(cam.name);
     setCamSourceType(cam.sourceType);
-    setCamSourceUri(cam.maskedSourceUri);
+    // Never pre-fill editable sourceUri with maskedSourceUri; leave blank unless Admin explicitly changes it
+    setCamSourceUri('');
     setCamActive(cam.isActive);
     setFormError(null);
     setCameraModalOpen(true);
@@ -159,11 +160,12 @@ export const AdminManagementPage: React.FC = () => {
     setFormError(null);
     try {
       if (editingCamera) {
+        const explicitNewUri = camSourceUri.trim();
         await camerasApi.update(editingCamera.id, {
           siteId: camSiteId,
           name: camName.trim(),
           sourceType: camSourceType,
-          sourceUri: camSourceUri.trim(),
+          sourceUri: explicitNewUri.length > 0 ? explicitNewUri : null,
           isActive: camActive,
         });
       } else {
@@ -190,7 +192,7 @@ export const AdminManagementPage: React.FC = () => {
         siteId: cam.siteId,
         name: cam.name,
         sourceType: cam.sourceType,
-        sourceUri: cam.maskedSourceUri,
+        sourceUri: null,
         isActive: !cam.isActive,
       });
       await loadAll();
@@ -734,16 +736,34 @@ export const AdminManagementPage: React.FC = () => {
                 </select>
               </div>
 
+              {editingCamera && (
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-600">
+                    Kayıtlı Kaynak Adresi (Maskeli — Değiştirilmedikçe Korunur)
+                  </label>
+                  <div
+                    data-testid="masked-source-uri-info"
+                    className="break-all rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-600"
+                  >
+                    {editingCamera.maskedSourceUri}
+                  </div>
+                </div>
+              )}
+
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  Kaynak URI / Dosya Yolu
+                  {editingCamera ? 'Yeni Kaynak Adresi (İsteğe Bağlı)' : 'Kaynak URI / Dosya Yolu'}
                 </label>
                 <input
                   type="text"
-                  required
+                  required={!editingCamera}
                   value={camSourceUri}
                   onChange={(e) => setCamSourceUri(e.target.value)}
-                  placeholder="rtsp://... veya video yolu"
+                  placeholder={
+                    editingCamera
+                      ? 'Mevcut adresi korumak için boş bırakın'
+                      : 'rtsp://... veya video yolu'
+                  }
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-amber-500 focus:outline-none"
                 />
               </div>

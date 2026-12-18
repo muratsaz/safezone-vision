@@ -26,7 +26,7 @@ public sealed record UpdateCameraRequest(
     Guid SiteId,
     string Name,
     CameraSourceType SourceType,
-    string SourceUri,
+    string? SourceUri,
     bool IsActive);
 
 public sealed class CreateCameraRequestValidator : AbstractValidator<CreateCameraRequest>
@@ -44,8 +44,8 @@ public sealed class CreateCameraRequestValidator : AbstractValidator<CreateCamer
             .IsInEnum();
 
         RuleFor(x => x.SourceUri)
-            .NotEmpty()
-            .MaximumLength(1000);
+            .MaximumLength(1000)
+            .When(x => !string.IsNullOrWhiteSpace(x.SourceUri));
     }
 }
 
@@ -64,7 +64,7 @@ public sealed class UpdateCameraRequestValidator : AbstractValidator<UpdateCamer
             .IsInEnum();
 
         RuleFor(x => x.SourceUri)
-            .NotEmpty()
-            .MaximumLength(1000);
+            .MaximumLength(1000)
+            .When(x => !string.IsNullOrWhiteSpace(x.SourceUri));
     }
 }
