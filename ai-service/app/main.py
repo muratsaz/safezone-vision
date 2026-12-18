@@ -1,25 +1,34 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
+import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+import cv2
+import numpy as np
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
 
 from app.config import Settings, get_settings
 from app.events.backend_client import BackendIngestClient, SpoolReplayResult
+from app.geometry.danger_zone import evaluate_zones
 from app.models import (
     CameraStartRequest,
     CameraStatusResponse,
     DangerZoneConfig,
+    PpeStatus,
 )
 from app.pipeline.camera_worker import CameraWorker, FrameDetector
+from app.vision.annotator import annotate_frame, encode_jpeg
 from app.vision.detector import YoloPpeDetector
 from app.vision.model_registry import build_model_info_payload
+from app.vision.ppe_evaluator import PersonPpeEvaluator
+from app.vision.tracker import PersonTracker
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +352,128 @@ def create_app(
             worker.mjpeg_frames(max_frames=max_frames),
             media_type="multipart/x-mixed-replace; boundary=frame",
         )
+
+    @app.post("/analyze/image")
+    async def analyze_image(
+        image: UploadFile = File(...),
+        zones_json: str = Form(default="[]"),
+        _auth: None = Depends(verify_stream_token),
+    ):
+        raw_bytes = await image.read()
+        if not raw_bytes or len(raw_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Image file must be non-empty and at most 10 MB.",
+            )
+
+        try:
+            raw_zones = json.loads(zones_json or "[]")
+            zones = [DangerZoneConfig.model_validate(z) for z in raw_zones]
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid zones_json payload: {exc}",
+            ) from exc
+
+        def _run_analysis() -> dict:
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None:
+                raise ValueError("Uploaded bytes could not be decoded as a valid image.")
+
+            frame_h, frame_w = frame.shape[:2]
+            detections = state.detector.detect(frame, frame_index=0)
+            person_bboxes = [d.bbox for d in detections if d.canonical_label == "person"]
+            tracker = PersonTracker()
+            tracked_persons = tracker.update(person_bboxes)
+            evaluator = PersonPpeEvaluator()
+            assessments = evaluator.evaluate(
+                tracked_persons=tracked_persons,
+                detections=detections,
+                frame_w=frame_w,
+                frame_h=frame_h,
+            )
+
+            zone_by_id = {z.id: z.name for z in zones}
+            violations: list[dict] = []
+            serialized_assessments: list[dict] = []
+
+            for a in assessments:
+                violated_zones = evaluate_zones(a.bbox, frame_w, frame_h, zones)
+                a.violated_zone_ids = [z.id for z in violated_zones]
+                violated_zone_names = [zone_by_id.get(z.id, str(z.id)) for z in violated_zones]
+
+                for z in violated_zones:
+                    violations.append(
+                        {
+                            "trackId": a.track_id,
+                            "violationType": "DangerZoneEntry",
+                            "dangerZoneName": z.name,
+                            "modelScore": None,
+                            "modelScoreSubject": None,
+                        }
+                    )
+                if a.helmet.status == PpeStatus.VIOLATION:
+                    violations.append(
+                        {
+                            "trackId": a.track_id,
+                            "violationType": "NoHelmet",
+                            "dangerZoneName": None,
+                            "modelScore": a.helmet.model_score,
+                            "modelScoreSubject": a.helmet.model_score_subject,
+                        }
+                    )
+                if a.vest.status == PpeStatus.VIOLATION:
+                    violations.append(
+                        {
+                            "trackId": a.track_id,
+                            "violationType": "NoVest",
+                            "dangerZoneName": None,
+                            "modelScore": a.vest.model_score,
+                            "modelScoreSubject": a.vest.model_score_subject,
+                        }
+                    )
+
+                serialized_assessments.append(
+                    {
+                        "trackId": a.track_id,
+                        "helmet": {
+                            "status": a.helmet.status.value,
+                            "reason": a.helmet.reason,
+                            "modelScore": a.helmet.model_score,
+                            "modelScoreSubject": a.helmet.model_score_subject,
+                        },
+                        "vest": {
+                            "status": a.vest.status.value,
+                            "reason": a.vest.reason,
+                            "modelScore": a.vest.model_score,
+                            "modelScoreSubject": a.vest.model_score_subject,
+                        },
+                        "violatedZoneIds": [str(zid) for zid in a.violated_zone_ids],
+                        "violatedZoneNames": violated_zone_names,
+                    }
+                )
+
+            annotated = annotate_frame(frame, zones, assessments)
+            jpeg_bytes = encode_jpeg(annotated, quality=state.settings.jpeg_quality)
+
+            return {
+                "annotatedImageBase64": base64.b64encode(jpeg_bytes).decode("ascii"),
+                "imageWidth": frame_w,
+                "imageHeight": frame_h,
+                "personCount": len(assessments),
+                "confidenceThreshold": state.settings.confidence_threshold,
+                "assessments": serialized_assessments,
+                "violations": violations,
+            }
+
+        try:
+            return await asyncio.to_thread(_run_analysis)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
 
     return app
 

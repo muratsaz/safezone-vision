@@ -8,6 +8,7 @@ import type {
   CreateSiteRequest,
   CreateUserRequest,
   DangerZoneDto,
+  ImageAnalysisResultDto,
   PagedResult,
   ReviewViolationRequest,
   RoleDto,
@@ -20,7 +21,9 @@ import type {
   UserProfileDto,
   ViolationEventDto,
   ViolationFilterParams,
+  ViolationStatus,
   ViolationTrendBucketDto,
+  ViolationType,
 } from '../types/api';
 import { apiFetchBlob, apiRequest, apiRequestWithMeta, type ResponseWithMeta } from './httpClient';
 
@@ -89,13 +92,23 @@ export const camerasApi = {
 
   getStreamStatus: (cameraId: string, signal?: AbortSignal) =>
     apiRequest<CameraStreamStatusDto>(`/api/cameras/${cameraId}/stream/status`, { signal }),
+
+  analyzeImage: (cameraId: string, file: File) => {
+    const form = new FormData();
+    form.append('image', file);
+    return apiRequest<ImageAnalysisResultDto>(`/api/cameras/${cameraId}/analyze-image`, {
+      method: 'POST',
+      body: form,
+    });
+  },
 };
 
 // --- Danger Zones ---
 export const dangerZonesApi = {
-  getByCamera: (cameraId: string, includeInactive = true) =>
+  getByCamera: (cameraId: string, includeInactive = true, signal?: AbortSignal) =>
     apiRequest<DangerZoneDto[]>(
-      `/api/cameras/${cameraId}/danger-zones${toQueryString({ includeInactive })}`
+      `/api/cameras/${cameraId}/danger-zones${toQueryString({ includeInactive })}`,
+      { signal }
     ),
 
   create: (cameraId: string, request: CreateDangerZoneRequest): Promise<ResponseWithMeta<DangerZoneDto>> =>
@@ -150,21 +163,52 @@ export const violationsApi = {
       body: request,
     }),
 
-  getSummaryByCamera: (params?: { fromUtc?: string; toUtc?: string }) =>
+  getSummaryByCamera: (
+    params?: {
+      fromUtc?: string;
+      toUtc?: string;
+      siteId?: string;
+      cameraId?: string;
+      violationType?: ViolationType;
+      status?: ViolationStatus;
+    },
+    signal?: AbortSignal
+  ) =>
     apiRequest<CameraViolationSummaryDto[]>(
       `/api/violations/summary/by-camera${toQueryString({
         fromUtc: params?.fromUtc,
         toUtc: params?.toUtc,
-      })}`
+        siteId: params?.siteId,
+        cameraId: params?.cameraId,
+        violationType: params?.violationType,
+        status: params?.status,
+      })}`,
+      { signal }
     ),
 
-  getTrends: (params?: { fromUtc?: string; toUtc?: string; granularity?: 'daily' | 'weekly' }) =>
+  getTrends: (
+    params?: {
+      fromUtc?: string;
+      toUtc?: string;
+      siteId?: string;
+      cameraId?: string;
+      violationType?: ViolationType;
+      status?: ViolationStatus;
+      granularity?: 'daily' | 'weekly';
+    },
+    signal?: AbortSignal
+  ) =>
     apiRequest<ViolationTrendBucketDto[]>(
       `/api/violations/summary/trends${toQueryString({
         fromUtc: params?.fromUtc,
         toUtc: params?.toUtc,
+        siteId: params?.siteId,
+        cameraId: params?.cameraId,
+        violationType: params?.violationType,
+        status: params?.status,
         granularity: params?.granularity ?? 'daily',
-      })}`
+      })}`,
+      { signal }
     ),
 };
 

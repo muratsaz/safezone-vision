@@ -2,7 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { Activity, AlertTriangle, Bell, Camera, RefreshCw, Wifi, WifiOff } from 'lucide-react';
 import { camerasApi, sitesApi } from '../api/endpoints';
 import { MjpegViewer } from '../components/MjpegViewer';
+import { PhotoAnalyzeCard } from '../components/PhotoAnalyzeCard';
 import { ViolationDetailModal } from '../components/ViolationDetailModal';
+import { useAuth } from '../auth/AuthContext';
 import { useViolationHub } from '../realtime/useViolationHub';
 import type {
   CameraDto,
@@ -21,6 +23,7 @@ import {
 } from '../utils/labels';
 
 export const LiveMonitoringPage: React.FC = () => {
+  const { canReviewViolations } = useAuth();
   const [sites, setSites] = useState<SiteDto[]>([]);
   const [selectedSiteId, setSelectedSiteId] = useState<string>('');
   const [cameras, setCameras] = useState<CameraDto[]>([]);
@@ -270,6 +273,13 @@ export const LiveMonitoringPage: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {canReviewViolations && (
+            <PhotoAnalyzeCard
+              cameraId={selectedCameraId || null}
+              cameraName={selectedCamera?.name}
+            />
+          )}
         </div>
 
         {/* Live Violations Feed Column */}

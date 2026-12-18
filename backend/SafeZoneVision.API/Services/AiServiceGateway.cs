@@ -41,6 +41,13 @@ public interface IAiServiceGateway
         Guid cameraId,
         IReadOnlyList<DangerZoneDto> activeZones,
         CancellationToken cancellationToken = default);
+
+    Task<HttpResponseMessage> AnalyzeImageAsync(
+        byte[] imageBytes,
+        string fileName,
+        string contentType,
+        IReadOnlyList<DangerZoneDto> activeZones,
+        CancellationToken cancellationToken = default);
 }
 
 public sealed class AiServiceGateway : IAiServiceGateway
@@ -223,6 +230,41 @@ public sealed class AiServiceGateway : IAiServiceGateway
 
             return CreateFailedSyncResult(cameraId, activeZones.Count);
         }
+    }
+
+    public async Task<HttpResponseMessage> AnalyzeImageAsync(
+        byte[] imageBytes,
+        string fileName,
+        string contentType,
+        IReadOnlyList<DangerZoneDto> activeZones,
+        CancellationToken cancellationToken = default)
+    {
+        List<AiDangerZonePayload> zonePayloads = activeZones
+            .Where(zone => zone.IsActive)
+            .Select(zone => new AiDangerZonePayload(
+                Id: zone.Id,
+                Name: zone.Name,
+                IsActive: zone.IsActive,
+                Polygon: zone.Polygon
+                    .Select(point => new AiPolygonPointPayload(point.X, point.Y))
+                    .ToList()))
+            .ToList();
+
+        string zonesJson = JsonSerializer.Serialize(zonePayloads, JsonOptions);
+
+        var form = new MultipartFormDataContent();
+        var fileContent = new ByteArrayContent(imageBytes);
+        fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+        form.Add(fileContent, "image", string.IsNullOrWhiteSpace(fileName) ? "upload.jpg" : fileName);
+        form.Add(new StringContent(zonesJson), "zones_json");
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUri("/analyze/image"))
+        {
+            Content = form
+        };
+        AttachStreamToken(request);
+
+        return await _httpClient.SendAsync(request, cancellationToken);
     }
 
     private Uri BuildEndpointUri(string relativePath)

@@ -72,7 +72,7 @@ export interface UpdateCameraRequest {
   siteId: string;
   name: string;
   sourceType: CameraSourceType;
-  sourceUri: string;
+  sourceUri?: string | null;
   isActive: boolean;
 }
 
@@ -231,4 +231,35 @@ export interface ProblemDetails {
   instance?: string;
   errors?: Record<string, string[]>;
   traceId?: string;
+}
+
+export interface ImageAnalysisPpeDecision {
+  status: 'COMPLIANT' | 'VIOLATION' | 'UNCERTAIN';
+  reason: string;
+  modelScore: number | null;
+  modelScoreSubject: string | null;
+}
+
+export interface ImageAnalysisPersonAssessment {
+  trackId: string;
+  helmet: ImageAnalysisPpeDecision;
+  vest: ImageAnalysisPpeDecision;
+  violatedZoneIds: string[];
+  violatedZoneNames: string[];
+}
+
+export interface ImageAnalysisResultDto {
+  annotatedImageBase64: string;
+  imageWidth: number;
+  imageHeight: number;
+  personCount: number;
+  confidenceThreshold: number;
+  assessments: ImageAnalysisPersonAssessment[];
+  violations: {
+    trackId: string;
+    violationType: ViolationType;
+    dangerZoneName: string | null;
+    modelScore: number | null;
+    modelScoreSubject: string | null;
+  }[];
 }
